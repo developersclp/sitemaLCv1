@@ -105,11 +105,18 @@ class TestPainelTempos(unittest.TestCase):
                 + c["tempo_setor_s"]
                 + c["tempo_trajeto_s"]
                 + c["tempo_aterro_s"]
-                + c["tempo_refeicao_s"]
-                + c["tempo_sos_s"]
-                + c["tempo_parada_externa_s"]
             )
             self.assertAlmostEqual(c["jornada_total_s"], soma_partes, delta=1.5)
+            self.assertAlmostEqual(
+                c["tempo_operacional_central_s"],
+                c["tempo_setor_s"] + c["tempo_trajeto_s"],
+                delta=1.5,
+            )
+            self.assertAlmostEqual(
+                c["tempo_trajeto_s"],
+                c["tempo_trajeto_diurno_s"] + c["tempo_trajeto_noturno_s"],
+                delta=1.5,
+            )
             soma_traj = (
                 c["trajeto_garagem_setor_s"]
                 + c["trajeto_setor_aterro_s"]

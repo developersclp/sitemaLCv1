@@ -716,7 +716,12 @@ def listar_rotas_cidade(contrato_id: str) -> List[Dict[str, Any]]:
         if len(partes) < 2 or partes[0].strip() != cidade:
             continue
         turno = partes[-1].strip()
-        for arq in sorted(glob.glob(os.path.join(caminho_pasta, "**", "*.gpkg"), recursive=True)):
+        pasta_rotas_direta = os.path.join(caminho_pasta, "rotas")
+        if os.path.isdir(pasta_rotas_direta):
+            arqs = sorted(glob.glob(os.path.join(pasta_rotas_direta, "*.gpkg")))
+        else:
+            arqs = sorted(glob.glob(os.path.join(caminho_pasta, "**", "*.gpkg"), recursive=True))
+        for arq in arqs:
             apelido = os.path.splitext(os.path.basename(arq))[0].strip()
             rotas.append({
                 "apelido": apelido,

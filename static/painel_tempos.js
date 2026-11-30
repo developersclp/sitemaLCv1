@@ -32,21 +32,19 @@
     var COR_ESTADO = {
         SETOR: '#00A859',
         TRAJETO: '#2563EB',
+        TRAJETO_DIURNO: '#2563EB',
+        TRAJETO_NOTURNO: '#4F46E5',
         ATERRO: '#D97706',
-        GARAGEM: '#64748B',
-        REFEICAO: '#8B5CF6',
-        SOS: '#DC2626',
-        PARADA_EXTERNA: '#F43F5E'
+        GARAGEM: '#64748B'
     };
 
     var NOME_ESTADO = {
         SETOR: 'Em Setor (Coleta)',
         TRAJETO: 'Trajeto / Deslocamento',
+        TRAJETO_DIURNO: 'Trajeto Diurno (05h→17h)',
+        TRAJETO_NOTURNO: 'Trajeto Noturno (17h→05h)',
         ATERRO: 'Aterro / Descarga',
-        GARAGEM: 'Garagem / Base',
-        REFEICAO: 'Refeição',
-        SOS: 'SOS / Manutenção',
-        PARADA_EXTERNA: 'Parada Externa >5m'
+        GARAGEM: 'Garagem / Base'
     };
 
     function $(id) { return document.getElementById(id); }
@@ -494,6 +492,7 @@
     function filtrarViagensAterro() {
         var lista = (state.dados && state.dados.viagens_aterro) || [];
         return lista.filter(function (v) {
+            if (state.turnoFiltro !== 'all' && v.turno && v.turno !== state.turnoFiltro) return false;
             if (state.placaFiltro !== 'all' && v.placa !== state.placaFiltro) return false;
             if (state.setorFiltro !== 'all' && v.setor_origem !== state.setorFiltro) return false;
             if (state.busca) {
@@ -509,13 +508,26 @@
         if (!d) return;
         var r = d.resumo || {};
         var isMes = r.modo === 'mes';
+        var opCentralS = (r.tempo_operacional_central_total_s != null)
+            ? r.tempo_operacional_central_total_s
+            : (Number(r.tempo_setor_total_s || 0) + Number(r.tempo_trajeto_total_s || 0));
+        var opCentralMedioS = (r.tempo_operacional_central_medio_caminhao_s != null)
+            ? r.tempo_operacional_central_medio_caminhao_s
+            : (Number(r.jornada_total_s || 0) > 0 && Number(r.caminhoes_ativos || 0) > 0 ? (opCentralS / r.caminhoes_ativos) : 0);
+        var pctOpCentral = (r.pct_tempo_operacional_central != null)
+            ? r.pct_tempo_operacional_central
+            : (Number(r.pct_tempo_setor || 0) + Number(r.pct_tempo_trajeto || 0)).toFixed(1);
+        var trajDiuS = Number(r.tempo_trajeto_diurno_s != null ? r.tempo_trajeto_diurno_s : r.tempo_trajeto_total_s || 0);
+        var trajNotS = Number(r.tempo_trajeto_noturno_s || 0);
+        var pctTrajDiu = Number(r.pct_tempo_trajeto_diurno != null ? r.pct_tempo_trajeto_diurno : r.pct_tempo_trajeto || 0);
+        var pctTrajNot = Number(r.pct_tempo_trajeto_noturno || 0);
 
         var kpisHtml = [
             '<div class="pt-kpi-grid">',
             '  <div class="pt-kpi-card">',
-            '    <span class="pt-kpi-label">Jornada Operacional Total</span>',
-            '    <span class="pt-kpi-val">' + fmtDur(r.jornada_total_s) + '</span>',
-            '    <span class="pt-kpi-sub">Média/caminhão: <b>' + fmtDur(r.jornada_media_caminhao_s) + '</b> · ' + (isMes ? (r.dias_operacionais + ' dias op.') : ('1ª saída ' + (r.primeira_saida_garagem || '--:--') + ' → ' + (r.ultimo_retorno_garagem || '--:--'))) + '</span>',
+            '    <span class="pt-kpi-label">Tempo Operacional (Efetivo + Trajeto)</span>',
+            '    <span class="pt-kpi-val">' + fmtDur(opCentralS) + ' <small style="font-size:0.78rem;">(' + pctOpCentral + '%)</small></span>',
+            '    <span class="pt-kpi-sub">Efetivo: <b>' + fmtDur(r.tempo_setor_total_s) + '</b> + Trajeto: <b>' + fmtDur(r.tempo_trajeto_total_s) + '</b> · Média/cam: <b>' + fmtDur(opCentralMedioS) + '</b></span>',
             '  </div>',
             '  <div class="pt-kpi-card c-emerald">',
             '    <span class="pt-kpi-label">Tempo Efetivo em Setor</span>',
@@ -532,6 +544,11 @@
             '    <span class="pt-kpi-val" style="color:#2563EB;">' + fmtDur(r.tempo_trajeto_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_trajeto + '%)</small></span>',
             '    <span class="pt-kpi-sub">Média/caminhão: <b>' + fmtDur(r.tempo_trajeto_medio_caminhao_s) + '</b> · Vel. média: <b>' + r.vel_media_trajeto_kmh + ' km/h</b></span>',
             '  </div>',
+            '  <div class="pt-kpi-card c-blue">',
+            '    <span class="pt-kpi-label">Trajeto Diurno vs Noturno</span>',
+            '    <span class="pt-kpi-val" style="color:#4F46E5;font-size:1.08rem;">☀️ ' + fmtDur(trajDiuS) + ' <span style="color:#94A3B8;font-weight:500;">/</span> 🌙 ' + fmtDur(trajNotS) + '</span>',
+            '    <span class="pt-kpi-sub">Diurno (05h→17h): <b>' + (r.km_trajeto_diurno || 0) + ' km</b> · Noturno (17h→05h): <b>' + (r.km_trajeto_noturno || 0) + ' km</b></span>',
+            '  </div>',
             '  <div class="pt-kpi-card c-slate">',
             '    <span class="pt-kpi-label">Tempo na Garagem</span>',
             '    <span class="pt-kpi-val">' + fmtDur(r.tempo_garagem_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_garagem + '%)</small></span>',
@@ -541,11 +558,6 @@
             '    <span class="pt-kpi-label">Tempo no Aterro / Descarga</span>',
             '    <span class="pt-kpi-val" style="color:#D97706;">' + fmtDur(r.tempo_aterro_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_aterro + '%)</small></span>',
             '    <span class="pt-kpi-sub"><b>' + r.qtd_viagens_aterro + '</b> viagens · Média: <b>' + fmtDurMin(r.tempo_medio_por_descarga_s) + '</b> · Peso: <b>' + fmtPeso(r.peso_total_kg) + '</b></span>',
-            '  </div>',
-            '  <div class="pt-kpi-card c-rose">',
-            '    <span class="pt-kpi-label">Refeição, SOS & Paradas</span>',
-            '    <span class="pt-kpi-val" style="color:#E11D48;">' + fmtDur(r.tempo_paradas_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_paradas + '%)</small></span>',
-            '    <span class="pt-kpi-sub">Refeição: <b>' + fmtDur(r.tempo_refeicao_total_s) + '</b> · SOS: <b>' + fmtDur(r.tempo_sos_total_s) + '</b> · Outras: <b>' + fmtDur(r.tempo_parada_externa_total_s) + '</b></span>',
             '  </div>',
             '  <div class="pt-kpi-card c-purple">',
             '    <span class="pt-kpi-label">Ritmo & Velocidade de Coleta</span>',
@@ -558,22 +570,22 @@
         var compHtml = [
             '<div class="pt-comp-card">',
             '  <div class="pt-comp-header">',
-            '    <span class="pt-comp-title">Distribuição Completa do Tempo da Operação (100% da Jornada)</span>',
-            '    <span style="font-size:0.72rem;color:#475569;">Saída média Diurno: <b>' + esc(r.hora_media_saida_diurno || '--:--') + '</b> · Noturno: <b>' + esc(r.hora_media_saida_noturno || '--:--') + '</b></span>',
+            '    <span class="pt-comp-title">Distribuição Completa do Tempo da Operação (Jornada Total: ' + fmtDur(r.jornada_total_s) + ')</span>',
+            '    <span style="font-size:0.72rem;color:#475569;">' + (isMes ? (r.dias_operacionais + ' dias op.') : ('1ª saída ' + esc(r.primeira_saida_garagem || '--:--') + ' → ' + esc(r.ultimo_retorno_garagem || '--:--'))) + ' · Saída média Diurno: <b>' + esc(r.hora_media_saida_diurno || '--:--') + '</b> · Noturno: <b>' + esc(r.hora_media_saida_noturno || '--:--') + '</b></span>',
             '  </div>',
             '  <div class="pt-comp-bar">',
             '    <div class="pt-comp-seg" style="width:' + r.pct_tempo_setor + '%;background:' + COR_ESTADO.SETOR + ';" title="Em Setor: ' + fmtDur(r.tempo_setor_total_s) + '">' + (r.pct_tempo_setor >= 7 ? r.pct_tempo_setor + '%' : '') + '</div>',
-            '    <div class="pt-comp-seg" style="width:' + r.pct_tempo_trajeto + '%;background:' + COR_ESTADO.TRAJETO + ';" title="Trajeto: ' + fmtDur(r.tempo_trajeto_total_s) + '">' + (r.pct_tempo_trajeto >= 7 ? r.pct_tempo_trajeto + '%' : '') + '</div>',
+            '    <div class="pt-comp-seg" style="width:' + pctTrajDiu + '%;background:' + COR_ESTADO.TRAJETO_DIURNO + ';" title="Trajeto Diurno: ' + fmtDur(trajDiuS) + '">' + (pctTrajDiu >= 6 ? pctTrajDiu + '%' : '') + '</div>',
+            '    <div class="pt-comp-seg" style="width:' + pctTrajNot + '%;background:' + COR_ESTADO.TRAJETO_NOTURNO + ';" title="Trajeto Noturno: ' + fmtDur(trajNotS) + '">' + (pctTrajNot >= 6 ? pctTrajNot + '%' : '') + '</div>',
             '    <div class="pt-comp-seg" style="width:' + r.pct_tempo_aterro + '%;background:' + COR_ESTADO.ATERRO + ';" title="Aterro: ' + fmtDur(r.tempo_aterro_total_s) + '">' + (r.pct_tempo_aterro >= 6 ? r.pct_tempo_aterro + '%' : '') + '</div>',
             '    <div class="pt-comp-seg" style="width:' + r.pct_tempo_garagem + '%;background:' + COR_ESTADO.GARAGEM + ';" title="Garagem: ' + fmtDur(r.tempo_garagem_total_s) + '">' + (r.pct_tempo_garagem >= 6 ? r.pct_tempo_garagem + '%' : '') + '</div>',
-            '    <div class="pt-comp-seg" style="width:' + r.pct_tempo_paradas + '%;background:' + COR_ESTADO.PARADA_EXTERNA + ';" title="Paradas/Ref/SOS: ' + fmtDur(r.tempo_paradas_total_s) + '">' + (r.pct_tempo_paradas >= 5 ? r.pct_tempo_paradas + '%' : '') + '</div>',
             '  </div>',
             '  <div class="pt-comp-legend">',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.SETOR + ';"></span>Em Setor: <b>' + fmtDur(r.tempo_setor_total_s) + '</b> (' + r.pct_tempo_setor + '%)</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO + ';"></span>Trajeto: <b>' + fmtDur(r.tempo_trajeto_total_s) + '</b> (' + r.pct_tempo_trajeto + '%)</span>',
+            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO_DIURNO + ';"></span>Trajeto Diurno: <b>' + fmtDur(trajDiuS) + '</b> (' + pctTrajDiu + '%)</span>',
+            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO_NOTURNO + ';"></span>Trajeto Noturno: <b>' + fmtDur(trajNotS) + '</b> (' + pctTrajNot + '%)</span>',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.ATERRO + ';"></span>Aterro: <b>' + fmtDur(r.tempo_aterro_total_s) + '</b> (' + r.pct_tempo_aterro + '%)</span>',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.GARAGEM + ';"></span>Garagem: <b>' + fmtDur(r.tempo_garagem_total_s) + '</b> (' + r.pct_tempo_garagem + '%)</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.PARADA_EXTERNA + ';"></span>Refeição/SOS/Paradas: <b>' + fmtDur(r.tempo_paradas_total_s) + '</b> (' + r.pct_tempo_paradas + '%)</span>',
             '  </div>',
             '  <div class="pt-subtraj-row">',
             '    <span style="font-size:0.71rem;font-weight:800;color:#475569;align-self:center;">DETALHE DOS TRAJETOS:</span>',
@@ -660,8 +672,9 @@
 
             if (exp) {
                 var subRows = (s.caminhoes || []).map(function (c) {
+                    var inlogTag = c.confirmado_inlog ? ' <span class="pt-badge pt-badge-ok" title="Confirmado no Relatório Diário / Tempo Real Inlog">✓ Inlog</span>' : '';
                     return '<tr>' +
-                        '<td><b>' + esc(c.placa) + '</b></td>' +
+                        '<td><b>' + esc(c.placa) + '</b>' + inlogTag + '</td>' +
                         '<td><span class="pt-badge ' + (c.eh_principal ? 'pt-badge-pri' : 'pt-badge-apoio') + '">' + esc(c.papel) + '</span></td>' +
                         '<td>' + esc(c.motorista || '-') + '</td>' +
                         '<td>' + (isMes ? (c.dias_no_setor + ' dias') : (esc(c.entrada_hhmm) + ' → ' + esc(c.saida_hhmm))) + '</td>' +
@@ -730,6 +743,9 @@
         var rowsHtml = caminhoes.map(function (c) {
             var exp = Boolean(state.expandCam[c.placa]);
             var badgeTur = c.turno === 'NOTURNO' ? '<span class="pt-badge pt-badge-noturno">Noturno</span>' : '<span class="pt-badge pt-badge-diurno">Diurno</span>';
+            var opCentralCam = (c.tempo_operacional_central_s != null)
+                ? c.tempo_operacional_central_s
+                : (Number(c.tempo_setor_s || 0) + Number(c.tempo_trajeto_s || 0));
             var html = '<tr class="pt-row-main ' + (exp ? 'pt-row-expanded' : '') + '" data-placa="' + esc(c.placa) + '">' +
                 '<td><b>' + (exp ? '▾ ' : '▸ ') + esc(c.placa) + '</b><div style="font-size:0.67rem;color:#64748B;">' + esc(c.tipo_veiculo || '') + (isMes ? (' · ' + c.dias_ativos + 'd') : '') + '</div></td>' +
                 '<td>' + badgeTur + '</td>' +
@@ -738,9 +754,9 @@
                 '<td><b>' + fmtDur(c.jornada_total_s) + '</b>' + (isMes ? ('<div style="font-size:0.67rem;color:#64748B;">' + fmtDur(c.jornada_media_dia_s) + '/dia</div>') : '') + '</td>' +
                 '<td>' + fmtDur(c.tempo_garagem_s) + '</td>' +
                 '<td style="color:#059669;"><b>' + fmtDur(c.tempo_setor_s) + '</b></td>' +
-                '<td style="color:#2563EB;"><b>' + fmtDur(c.tempo_trajeto_s) + '</b></td>' +
+                '<td style="color:#2563EB;"><b>' + fmtDur(c.tempo_trajeto_s) + '</b><div style="font-size:0.67rem;color:#64748B;">D: ' + fmtDur(c.tempo_trajeto_diurno_s) + ' · N: ' + fmtDur(c.tempo_trajeto_noturno_s) + '</div></td>' +
                 '<td style="color:#D97706;"><b>' + fmtDur(c.tempo_aterro_s) + '</b><div style="font-size:0.67rem;color:#64748B;">' + c.qtd_viagens_aterro + 'x · ' + fmtPeso(c.peso_total_kg) + '</div></td>' +
-                '<td>' + fmtDur(c.tempo_paradas_total_s) + '</td>' +
+                '<td><b>' + fmtDur(opCentralCam) + '</b></td>' +
                 '<td><b>' + c.pct_eficiencia_produtiva + '%</b></td>' +
                 '<td>' + c.km_rodado_total + ' km<div style="font-size:0.67rem;color:#64748B;">Coleta: ' + c.km_coletado + ' km (' + c.vel_media_coleta_kmh + ' km/h)</div></td>' +
                 '</tr>';
@@ -763,12 +779,12 @@
                     '    <div class="pt-subcard-title">🚚 Quebra Completa de Trajetos & Garagem</div>' +
                     '    <div class="pt-stat-list">' +
                     '      <div class="pt-stat-item"><span>Garagem (Pré / Interm. / Pós)</span><b>' + fmtDur(c.garagem_pre_saida_s) + ' / ' + fmtDur(c.garagem_intermediaria_s) + ' / ' + fmtDur(c.garagem_pos_retorno_s) + '</b></div>' +
+                    '      <div class="pt-stat-item"><span>Trajeto Diurno / Noturno</span><b>' + fmtDur(c.tempo_trajeto_diurno_s) + ' / ' + fmtDur(c.tempo_trajeto_noturno_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Garagem → 1º Setor</span><b>' + fmtDur(c.trajeto_garagem_setor_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Setor → Aterro (Ida Carregado)</span><b>' + fmtDur(c.trajeto_setor_aterro_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Aterro → Setor (Retorno Vazio)</span><b>' + fmtDur(c.trajeto_aterro_setor_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Deslocamento Entre Setores</span><b>' + fmtDur(c.trajeto_entre_setores_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Retorno Final → Garagem</span><b>' + fmtDur(c.trajeto_retorno_garagem_s) + '</b></div>' +
-                    '      <div class="pt-stat-item"><span>Refeição / SOS / Parada Externa</span><b>' + fmtDur(c.tempo_refeicao_s) + ' / ' + fmtDur(c.tempo_sos_s) + ' / ' + fmtDur(c.tempo_parada_externa_s) + '</b></div>' +
                     '    </div>' +
                     '  </div>' +
                     '  <div class="pt-subcard" style="grid-column:span 2;">' +
@@ -796,9 +812,9 @@
             '      <th data-col="jornada_total_s">Jornada</th>',
             '      <th data-col="tempo_garagem_s">Garagem</th>',
             '      <th data-col="tempo_setor_s">Em Setor</th>',
-            '      <th data-col="tempo_trajeto_s">Trajeto</th>',
+            '      <th data-col="tempo_trajeto_s">Trajeto (D/N)</th>',
             '      <th data-col="tempo_aterro_s">Aterro</th>',
-            '      <th data-col="tempo_paradas_total_s">Paradas/Ref</th>',
+            '      <th data-col="tempo_operacional_central_s">Efetivo + Trajeto</th>',
             '      <th data-col="pct_eficiencia_produtiva">% Eficiência</th>',
             '      <th data-col="km_rodado_total">Km / Veloc.</th>',
             '    </tr></thead>',
@@ -829,37 +845,39 @@
         if (r.modo === 'mes') {
             var evs = state.dados.evolucao_diaria || [];
             var maxH = Math.max(1, Math.max.apply(null, evs.map(function (e) {
-                return (e.tempo_setor_s + e.tempo_trajeto_s + e.tempo_aterro_s + e.tempo_garagem_s + e.tempo_paradas_s) / 3600.0;
+                return (e.tempo_setor_s + e.tempo_trajeto_s + e.tempo_aterro_s + e.tempo_garagem_s) / 3600.0;
             })));
             var barsHtml = evs.map(function (ev) {
                 var hSet = ev.tempo_setor_s / 3600.0;
-                var hTra = ev.tempo_trajeto_s / 3600.0;
+                var hTraDiu = (ev.tempo_trajeto_diurno_s != null ? ev.tempo_trajeto_diurno_s : ev.tempo_trajeto_s) / 3600.0;
+                var hTraNot = (ev.tempo_trajeto_noturno_s || 0) / 3600.0;
                 var hAte = ev.tempo_aterro_s / 3600.0;
                 var hGar = ev.tempo_garagem_s / 3600.0;
-                var hPar = ev.tempo_paradas_s / 3600.0;
-                var totH = hSet + hTra + hAte + hGar + hPar;
+                var totH = hSet + hTraDiu + hTraNot + hAte + hGar;
                 var pxTot = Math.max(4, Math.round((totH / maxH) * 115));
                 function pxPart(v) { return totH > 0 ? Math.max(0, Math.round((v / totH) * pxTot)) : 0; }
                 return '<div class="pt-bar-col" data-dia="' + esc(ev.data_iso) + '" title="' + esc(ev.data_fmt + ' (' + ev.dia_semana + '): ' + fmtDur(totH * 3600) + ' | Cobertura ' + ev.pct_cobertura + '% — Clique para abrir Gantt do dia') + '">' +
                     '  <div class="pt-bar-stack" style="height:' + pxTot + 'px;">' +
                     '    <div style="height:' + pxPart(hSet) + 'px;background:' + COR_ESTADO.SETOR + ';"></div>' +
-                    '    <div style="height:' + pxPart(hTra) + 'px;background:' + COR_ESTADO.TRAJETO + ';"></div>' +
+                    '    <div style="height:' + pxPart(hTraDiu) + 'px;background:' + COR_ESTADO.TRAJETO_DIURNO + ';"></div>' +
+                    '    <div style="height:' + pxPart(hTraNot) + 'px;background:' + COR_ESTADO.TRAJETO_NOTURNO + ';"></div>' +
                     '    <div style="height:' + pxPart(hAte) + 'px;background:' + COR_ESTADO.ATERRO + ';"></div>' +
                     '    <div style="height:' + pxPart(hGar) + 'px;background:' + COR_ESTADO.GARAGEM + ';"></div>' +
-                    '    <div style="height:' + pxPart(hPar) + 'px;background:' + COR_ESTADO.PARADA_EXTERNA + ';"></div>' +
                     '  </div>' +
                     '  <span class="pt-bar-lbl">' + esc(ev.data_fmt.slice(0, 2)) + '</span>' +
                     '</div>';
             }).join('');
 
             var trsHtml = evs.map(function (ev) {
+                var tdS = ev.tempo_trajeto_diurno_s != null ? ev.tempo_trajeto_diurno_s : ev.tempo_trajeto_s;
+                var tnS = ev.tempo_trajeto_noturno_s || 0;
                 return '<tr>' +
                     '<td><b>' + esc(ev.data_fmt) + '</b> <span style="color:#64748B;">(' + esc(ev.dia_semana) + ')</span></td>' +
                     '<td>' + ev.caminhoes_ativos + '</td>' +
                     '<td>' + ev.setores_executados + ' / ' + ev.setores_previstos + '</td>' +
                     '<td><b>' + ev.pct_cobertura + '%</b></td>' +
                     '<td style="color:#059669;"><b>' + fmtDur(ev.tempo_setor_s) + '</b></td>' +
-                    '<td style="color:#2563EB;">' + fmtDur(ev.tempo_trajeto_s) + '</td>' +
+                    '<td style="color:#2563EB;">' + fmtDur(tdS) + ' / <span style="color:#4F46E5;">' + fmtDur(tnS) + '</span></td>' +
                     '<td style="color:#D97706;">' + fmtDur(ev.tempo_aterro_s) + ' (' + ev.viagens_aterro + 'x)</td>' +
                     '<td>' + fmtDur(ev.tempo_garagem_s) + '</td>' +
                     '<td>' + fmtDur(ev.duracao_media_setor_s) + '</td>' +
@@ -874,7 +892,7 @@
                 '  <div class="pt-bars-chart">' + barsHtml + '</div>',
                 '</div>',
                 '<div class="pt-panel">',
-                '  <div class="pt-table-wrap"><table class="pt-table"><thead><tr><th>Dia</th><th>Caminhões</th><th>Setores</th><th>% Cob.</th><th>Em Setor</th><th>Trajeto</th><th>Aterro</th><th>Garagem</th><th>Média/Setor</th><th>Peso</th><th>Detalhe</th></tr></thead><tbody>' + trsHtml + '</tbody></table></div>',
+                '  <div class="pt-table-wrap"><table class="pt-table"><thead><tr><th>Dia</th><th>Caminhões</th><th>Setores</th><th>% Cob.</th><th>Em Setor</th><th>Trajeto (D / N)</th><th>Aterro</th><th>Garagem</th><th>Média/Setor</th><th>Peso</th><th>Detalhe</th></tr></thead><tbody>' + trsHtml + '</tbody></table></div>',
                 '</div>'
             ].join('');
 
@@ -910,7 +928,17 @@
                     var left = Math.max(0, Math.min(100, (b.start_s / durWin) * 100));
                     var width = Math.max(0.4, Math.min(100 - left, (b.dur_s / durWin) * 100));
                     var cor = COR_ESTADO[b.kind] || '#94A3B8';
-                    var tip = c.placa + ' · ' + (b.setor || NOME_ESTADO[b.kind] || b.kind) + ' (' + b.start_hhmm + ' → ' + b.end_hhmm + ' · ' + fmtDur(b.dur_s) + ')';
+                    var lblEstado = NOME_ESTADO[b.kind] || b.kind;
+                    if (b.kind === 'TRAJETO') {
+                        if (b.turno_trajeto === 'NOTURNO') {
+                            cor = COR_ESTADO.TRAJETO_NOTURNO;
+                            lblEstado = NOME_ESTADO.TRAJETO_NOTURNO;
+                        } else {
+                            cor = COR_ESTADO.TRAJETO_DIURNO;
+                            lblEstado = NOME_ESTADO.TRAJETO_DIURNO;
+                        }
+                    }
+                    var tip = c.placa + ' · ' + (b.setor || lblEstado) + ' (' + b.start_hhmm + ' → ' + b.end_hhmm + ' · ' + fmtDur(b.dur_s) + ')';
                     return '<div class="pt-gantt-blk" style="left:' + left.toFixed(2) + '%;width:' + width.toFixed(2) + '%;background:' + cor + ';" title="' + esc(tip) + '"></div>';
                 }).join('');
                 return '<div class="pt-gantt-row"><div class="pt-gantt-label" title="' + esc(c.placa + ' - ' + c.motorista) + '">' + esc(c.placa) + '</div><div class="pt-gantt-track">' + blks + '</div><div class="pt-gantt-summary">' + fmtDur(c.tempo_setor_s) + ' / ' + fmtDur(c.jornada_total_s) + '</div></div>';
@@ -938,12 +966,10 @@
             '  </div>',
             '  <div class="pt-comp-legend" style="margin-top:0;margin-bottom:10px;">',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.SETOR + ';"></span>Em Setor</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO + ';"></span>Trajeto</span>',
+            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO_DIURNO + ';"></span>Trajeto Diurno</span>',
+            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.TRAJETO_NOTURNO + ';"></span>Trajeto Noturno</span>',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.ATERRO + ';"></span>Aterro</span>',
             '    <span><span class="pt-dot" style="background:' + COR_ESTADO.GARAGEM + ';"></span>Garagem</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.REFEICAO + ';"></span>Refeição</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.SOS + ';"></span>SOS / Manutenção</span>',
-            '    <span><span class="pt-dot" style="background:' + COR_ESTADO.PARADA_EXTERNA + ';"></span>Parada Externa >5m</span>',
             '  </div>',
             '  <div class="pt-gantt-wrap">',
             '    <div class="pt-gantt-ruler"><div class="pt-gantt-ruler-ticks">' + ticks.map(function (tk) { return '<span>' + tk + '</span>'; }).join('') + '</div><div style="width:104px;"></div></div>',
@@ -992,6 +1018,8 @@
             '    <div class="pt-panel-head"><h3>🛣️ Decomposição dos Trajetos</h3></div>',
             '    <div class="pt-stat-list">',
             '      <div class="pt-stat-item"><span>Total em Deslocamento</span><b style="color:#2563EB;">' + fmtDur(r.tempo_trajeto_total_s) + ' (' + r.pct_tempo_trajeto + '%)</b></div>',
+            '      <div class="pt-stat-item"><span>☀️ Trajeto Diurno (05h→17h)</span><b style="color:#2563EB;">' + fmtDur(r.tempo_trajeto_diurno_s) + ' (' + (r.km_trajeto_diurno || 0) + ' km)</b></div>',
+            '      <div class="pt-stat-item"><span>🌙 Trajeto Noturno (17h→05h)</span><b style="color:#4F46E5;">' + fmtDur(r.tempo_trajeto_noturno_s) + ' (' + (r.km_trajeto_noturno || 0) + ' km)</b></div>',
             '      <div class="pt-stat-item"><span>Garagem → 1º Setor</span><b>' + fmtDur(r.trajeto_garagem_setor_s) + '</b></div>',
             '      <div class="pt-stat-item"><span>Setor → Aterro (Ida Carregado)</span><b>' + fmtDur(r.trajeto_setor_aterro_s) + '</b></div>',
             '      <div class="pt-stat-item"><span>Aterro → Setor (Retorno Vazio)</span><b>' + fmtDur(r.trajeto_aterro_setor_s) + '</b></div>',
@@ -1000,14 +1028,12 @@
             '    </div>',
             '  </div>',
             '  <div class="pt-panel">',
-            '    <div class="pt-panel-head"><h3>⚖️ Aterro, Balança & Paradas</h3></div>',
+            '    <div class="pt-panel-head"><h3>⚖️ Aterro & Balança</h3></div>',
             '    <div class="pt-stat-list">',
             '      <div class="pt-stat-item"><span>Tempo Total no Aterro</span><b style="color:#D97706;">' + fmtDur(r.tempo_aterro_total_s) + ' (' + r.pct_tempo_aterro + '%)</b></div>',
             '      <div class="pt-stat-item"><span>Viagens / Descargas Registradas</span><b>' + r.qtd_viagens_aterro + ' viagens</b></div>',
             '      <div class="pt-stat-item"><span>Tempo Médio por Descarga</span><b>' + fmtDurMin(r.tempo_medio_por_descarga_s) + '</b></div>',
             '      <div class="pt-stat-item"><span>Peso Total Descarregado</span><b>' + fmtPeso(r.peso_total_kg) + '</b></div>',
-            '      <div class="pt-stat-item"><span>Refeição & SOS / Manutenção</span><b>' + fmtDur(r.tempo_refeicao_total_s) + ' / ' + fmtDur(r.tempo_sos_total_s) + '</b></div>',
-            '      <div class="pt-stat-item"><span>Paradas Externas (>5 min)</span><b>' + fmtDur(r.tempo_parada_externa_total_s) + '</b></div>',
             '    </div>',
             '  </div>',
             '</div>',
@@ -1022,20 +1048,22 @@
         var ah = state.dados.atividade_horaria || [];
         var destaques = state.dados.destaques || [];
         var maxMin = Math.max(1, Math.max.apply(null, ah.map(function (x) {
-            return x.em_setor_min + x.em_trajeto_min + x.em_aterro_min + x.em_garagem_min + x.em_parada_min;
+            return x.em_setor_min + x.em_trajeto_min + x.em_aterro_min + x.em_garagem_min;
         })));
 
         var hourlyBars = ah.slice(0, 24).map(function (h) {
-            var tot = h.em_setor_min + h.em_trajeto_min + h.em_aterro_min + h.em_garagem_min + h.em_parada_min;
+            var trajDiu = (h.em_trajeto_diurno_min != null) ? h.em_trajeto_diurno_min : h.em_trajeto_min;
+            var trajNot = Number(h.em_trajeto_noturno_min || 0);
+            var tot = h.em_setor_min + trajDiu + trajNot + h.em_aterro_min + h.em_garagem_min;
             var pxTot = Math.max(3, Math.round((tot / maxMin) * 115));
             function pxP(v) { return tot > 0 ? Math.max(0, Math.round((v / tot) * pxTot)) : 0; }
-            return '<div class="pt-bar-col" title="' + esc(h.hora_rotulo + ': Setor ' + Math.round(h.em_setor_min) + 'm | Trajeto ' + Math.round(h.em_trajeto_min) + 'm | Aterro ' + Math.round(h.em_aterro_min) + 'm | Garagem ' + Math.round(h.em_garagem_min) + 'm') + '">' +
+            return '<div class="pt-bar-col" title="' + esc(h.hora_rotulo + ': Setor ' + Math.round(h.em_setor_min) + 'm | Trajeto D ' + Math.round(trajDiu) + 'm · N ' + Math.round(trajNot) + 'm | Aterro ' + Math.round(h.em_aterro_min) + 'm | Garagem ' + Math.round(h.em_garagem_min) + 'm') + '">' +
                 '  <div class="pt-bar-stack" style="height:' + pxTot + 'px;">' +
                 '    <div style="height:' + pxP(h.em_setor_min) + 'px;background:' + COR_ESTADO.SETOR + ';"></div>' +
-                '    <div style="height:' + pxP(h.em_trajeto_min) + 'px;background:' + COR_ESTADO.TRAJETO + ';"></div>' +
+                '    <div style="height:' + pxP(trajDiu) + 'px;background:' + COR_ESTADO.TRAJETO_DIURNO + ';"></div>' +
+                '    <div style="height:' + pxP(trajNot) + 'px;background:' + COR_ESTADO.TRAJETO_NOTURNO + ';"></div>' +
                 '    <div style="height:' + pxP(h.em_aterro_min) + 'px;background:' + COR_ESTADO.ATERRO + ';"></div>' +
                 '    <div style="height:' + pxP(h.em_garagem_min) + 'px;background:' + COR_ESTADO.GARAGEM + ';"></div>' +
-                '    <div style="height:' + pxP(h.em_parada_min) + 'px;background:' + COR_ESTADO.PARADA_EXTERNA + ';"></div>' +
                 '  </div>' +
                 '  <span class="pt-bar-lbl">' + esc(h.hora_rotulo.slice(0, 2)) + 'h</span>' +
                 '</div>';

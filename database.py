@@ -186,7 +186,7 @@ class _PgCursor:
             m = re.match(
                 r"^(\s*INSERT\s+INTO\s+[\s\S]+?\bVALUES\s*)\(([^()]+)\)(\s*(?:ON\s+CONFLICT[\s\S]*)?)$",
                 pg_sql,
-                flags=re.IGNORECASE,
+                flags=re.IGNORECASE, 
             )
             if m:
                 prefix, row_tpl, suffix = m.group(1), m.group(2), m.group(3)
