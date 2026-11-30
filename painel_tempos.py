@@ -42,7 +42,7 @@ import indicadores
 import malha_rotas
 from inlog_service import formatar_placa_hifen, janela_operacional_cidade, normalizar_ascii
 
-VERSAO_CACHE_TEMPOS = "v5"
+VERSAO_CACHE_TEMPOS = "v6"
 
 RAIO_FROTA_LOCAL_KM = 65.0
 RAIO_GARAGEM_M = 320.0
@@ -551,13 +551,18 @@ def _calcular_cobertura_espacial_setor_placa(
             placas_oficiais_setor[sc].add(pl)
 
     if dt_troca is not None and setor_turno:
-        lim_diu = dt_troca + timedelta(hours=1)
-        lim_not = dt_troca - timedelta(hours=1)
+        placas_so_diurno_rd: Set[str] = set()
+        for pl, info in (rd_por_placa or {}).items():
+            turnos_pl = {str(setor_turno.get(sc) or "").upper() for sc in (info.get("setores_rd") or []) if sc in setor_turno}
+            if "DIURNO" in turnos_pl and "NOTURNO" not in turnos_pl:
+                placas_so_diurno_rd.add(pl)
+        lim_diu_ext = dt_troca + timedelta(minutes=90)
         gps_diu: Dict[str, List[Dict[str, Any]]] = {}
         gps_not: Dict[str, List[Dict[str, Any]]] = {}
         for pl, pts in gps_filtrado.items():
-            p_d = [p for p in pts if p.get("_dt") is None or p["_dt"] < lim_diu]
-            p_n = [p for p in pts if p.get("_dt") is None or p["_dt"] >= lim_not]
+            t_corte_diu = lim_diu_ext if pl in placas_so_diurno_rd else dt_troca
+            p_d = [p for p in pts if p.get("_dt") is None or p["_dt"] < t_corte_diu]
+            p_n = [p for p in pts if p.get("_dt") is None or p["_dt"] >= dt_troca]
             if p_d:
                 gps_diu[pl] = p_d
             if p_n:
@@ -601,11 +606,6 @@ def _classificar_segmentos_cobertura(
         gps_filtrado, ref_lat, ref_lon, regras_coleta
     )
     buffer_m = regras["buffer_m"]
-
-    placas_oficiais_setor: Dict[str, Set[str]] = defaultdict(set)
-    for pl, info in (rd_por_placa or {}).items():
-        for sc in info.get("setores_rd") or []:
-            placas_oficiais_setor[sc].add(pl)
 
     ponto_coletado_grid: Dict[Tuple[int, int], List[Tuple[float, float, str]]] = {}
     pre_info: List[Dict[str, Any]] = []
@@ -1454,6 +1454,9 @@ def _construir_timeline_caminhao(
     setores_transito: Set[str] = set()
     for s_c, t_s in tempo_por_setor_raw.items():
         if s_c in setores_rd:
+            if m_map.get(s_c, 0.0) >= 100.0:
+                continue
+            setores_transito.add(s_c)
             continue
         # Sem vínculo oficial no RD Inlog: exige coleta física comprovada (>= 500 m) e permanência >= 10 min
         if not (m_map.get(s_c, 0.0) >= MIN_KM_SETOR_EFETIVO * 1000.0 and t_s >= 600.0):
@@ -1501,6 +1504,21 @@ def _construir_timeline_caminhao(
                 continue
         blocos_edge.append(b)
     blocos = _agrupar_blocos(blocos_edge)
+
+    # Passo 5c: Remove resíduos curtos (< 10 min) em setores sem vínculo RD que sobraram após limpeza de bordas
+    tot_rem: Dict[str, float] = defaultdict(float)
+    for b in blocos:
+        if b["kind"] == "SETOR" and b.get("setor"):
+            tot_rem[b["setor"]] += float(b["dur_s"])
+    setores_residuais = {
+        s_c for s_c, dur_t in tot_rem.items()
+        if s_c not in setores_rd and (dur_t < 600.0 or m_map.get(s_c, 0.0) < MIN_KM_SETOR_EFETIVO * 1000.0)
+    }
+    if setores_residuais:
+        blocos = _agrupar_blocos([
+            ({**b, "kind": "TRAJETO", "setor": None} if (b["kind"] == "SETOR" and b.get("setor") in setores_residuais) else b)
+            for b in blocos
+        ])
 
     # Passo 6: Classifica sub-tipos de GARAGEM e TRAJETO (separando Diurno e Noturno)
     return _finalizar_blocos_caminhao(placa, blocos, rd_info, dt_ini_op, dt_troca=dt_troca)
@@ -2210,12 +2228,12 @@ def calcular_painel_dia_cidade(
         # Busca Relatórios Diários do dia D e D+1 (turno noturno após meia-noite)
         rd_itens = []
         try:
-            rd_itens.extend(engine.inlog.get_relatorio_diario(data_iso, contrato_id=cid, force_refresh=False) or [])
+            rd_itens.extend(engine.inlog.get_relatorio_diario(data_iso, contrato_id=cid, force_refresh=force_refresh) or [])
         except Exception:
             pass
         try:
             if win["dia_seguinte"] <= datetime.now().strftime("%Y-%m-%d"):
-                rd_itens.extend(engine.inlog.get_relatorio_diario(win["dia_seguinte"], contrato_id=cid, force_refresh=False) or [])
+                rd_itens.extend(engine.inlog.get_relatorio_diario(win["dia_seguinte"], contrato_id=cid, force_refresh=force_refresh) or [])
         except Exception:
             pass
         if eh_hoje:
@@ -2232,6 +2250,27 @@ def calcular_painel_dia_cidade(
     for pl_rej in placas_rejeitadas:
         rd_por_placa.pop(pl_rej, None)
 
+    # Se alguma placa válida apareceu no RD (incluindo D+1) sem GPS carregado, busca o histórico complementar
+    if not usar_apenas_db_local:
+        placas_faltantes_gps = sorted(set(rd_por_placa.keys()) - set(gps_bruto.keys()) - placas_rejeitadas)
+        if placas_faltantes_gps:
+            gps_extra: Dict[str, List[Dict[str, Any]]] = {}
+            for pl_f in placas_faltantes_gps:
+                try:
+                    pts_f = engine.inlog.get_historico_gps_janela_operacional(
+                        pl_f, data_iso, contrato_id=cid, force_refresh=force_refresh
+                    ) or []
+                    if pts_f:
+                        gps_extra[pl_f] = pts_f
+                except Exception:
+                    pass
+            if gps_extra:
+                gps_ext_filt, pl_ext_rej = _filtrar_gps_local(gps_extra, ref_lat, ref_lon)
+                gps_filtrado.update(gps_ext_filt)
+                placas_rejeitadas.update(pl_ext_rej)
+                for pl_rej in pl_ext_rej:
+                    rd_por_placa.pop(pl_rej, None)
+
     rd_placas_por_setor: Dict[str, Set[str]] = defaultdict(set)
     for pl_rd, info_rd in rd_por_placa.items():
         for sc_rd in info_rd.get("setores_rd") or []:
@@ -2245,6 +2284,40 @@ def calcular_painel_dia_cidade(
     motoristas_map, veiculos_meta, tel_map, alarmes_map = _carregar_auxiliares_locais(
         cid, data_iso, win["dia_seguinte"], todas_placas_ativas
     )
+
+    # Filtra veículos incompatíveis com coleta domiciliar/seletiva de rotas
+    _tipos_excluidos_coleta = (
+        "POLIGUINDASTE", "ONIBUS", "MICRO ONIBUS", "RETRO ESCAVADEIRA",
+        "TANQUE PIPA", "SOCORRO", "VARREDEIRA", "TRATOR", "MUNK",
+        "HIDROJATO", "BALSA", "ROLL ON",
+    )
+    _tipos_condicionais_coleta = ("CACAMBA", "CARROCERIA", "BAU")
+    tem_seletiva_ativa = any(
+        "SELETIVA" in normalizar_ascii(f"{sm.get('codigo', '')} {sm.get('agenda_rotulo', '')}")
+        or "SCCS" in normalizar_ascii(sm.get("codigo", ""))
+        for sm in setores_meta.values()
+    )
+    placas_nao_coletoras: Set[str] = set()
+    for pl in todas_placas_ativas:
+        tipo_v = normalizar_ascii((veiculos_meta.get(pl) or {}).get("tipo") or "")
+        if not tipo_v:
+            continue
+        if any(t in tipo_v for t in _tipos_excluidos_coleta):
+            placas_nao_coletoras.add(pl)
+        elif any(t in tipo_v for t in _tipos_condicionais_coleta):
+            permitir_cond = (pl in rd_por_placa) or ("BAU" in tipo_v and tem_seletiva_ativa)
+            if not permitir_cond:
+                placas_nao_coletoras.add(pl)
+
+    if placas_nao_coletoras:
+        todas_placas_ativas = [pl for pl in todas_placas_ativas if pl not in placas_nao_coletoras]
+        for pl_ex in placas_nao_coletoras:
+            gps_filtrado.pop(pl_ex, None)
+            rd_por_placa.pop(pl_ex, None)
+        rd_placas_por_setor = defaultdict(set)
+        for pl_rd, info_rd in rd_por_placa.items():
+            for sc_rd in info_rd.get("setores_rd") or []:
+                rd_placas_por_setor[sc_rd].add(pl_rd)
 
     cobertura_setor, metros_setor_placa = _calcular_cobertura_espacial_setor_placa(
         engine, gps_filtrado, segs_ativos, ref_lat, ref_lon, rd_por_placa=rd_por_placa,
@@ -3635,34 +3708,72 @@ def iniciar_job_tempos(
     job_id = secrets.token_hex(10)
 
     if periodo["modo"] == "dia":
-        resultado = calcular_painel_dia_cidade(
-            engine=engine,
-            contrato_id=cid,
-            data_iso=periodo["data_inicial_iso"],
-            force_refresh=force_refresh,
-        )
+        done_evt = threading.Event()
+        res_box: List[Dict[str, Any]] = []
+        err_box: List[Exception] = []
+
         with _JOBS_TEMPOS_LOCK:
             _limpar_jobs_expirados()
             _JOBS_TEMPOS[job_id] = {
                 "job_id": job_id,
                 "contrato_id": cid,
                 "modo": "dia",
-                "status": "done",
-                "progresso_pct": 100.0,
+                "status": "running",
+                "progresso_pct": 15.0,
                 "data_atual": periodo["data_inicial_iso"],
-                "etapas_concluidas": 1,
+                "etapas_concluidas": 0,
                 "etapas_total": 1,
                 "criado_ts": time.time(),
-                "resultado": resultado,
+                "resultado": None,
                 "erro": None,
+            }
+
+        def _worker_dia() -> None:
+            try:
+                res_dia = calcular_painel_dia_cidade(
+                    engine=engine,
+                    contrato_id=cid,
+                    data_iso=periodo["data_inicial_iso"],
+                    force_refresh=force_refresh,
+                )
+                res_box.append(res_dia)
+                with _JOBS_TEMPOS_LOCK:
+                    job = _JOBS_TEMPOS.get(job_id)
+                    if job:
+                        job["status"] = "done"
+                        job["progresso_pct"] = 100.0
+                        job["etapas_concluidas"] = 1
+                        job["resultado"] = res_dia
+            except Exception as e:
+                print(f"[TEMPOS] Erro no job diário {job_id}: {e}")
+                err_box.append(e)
+                with _JOBS_TEMPOS_LOCK:
+                    job = _JOBS_TEMPOS.get(job_id)
+                    if job:
+                        job["status"] = "error"
+                        job["erro"] = str(e)
+            finally:
+                done_evt.set()
+
+        threading.Thread(target=_worker_dia, daemon=True).start()
+        if done_evt.wait(timeout=10.0):
+            if err_box:
+                raise err_box[0]
+            return {
+                "job_id": job_id,
+                "contrato_id": cid,
+                "status": "done",
+                "progresso_pct": 100.0,
+                "concluido_imediato": True,
+                "resultado": res_box[0],
             }
         return {
             "job_id": job_id,
             "contrato_id": cid,
-            "status": "done",
-            "progresso_pct": 100.0,
-            "concluido_imediato": True,
-            "resultado": resultado,
+            "status": "running",
+            "progresso_pct": 25.0,
+            "etapas_total": 1,
+            "concluido_imediato": False,
         }
 
     # Modo Mês: verifica se todos os dias já estão cacheados e prontos

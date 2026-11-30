@@ -233,7 +233,8 @@ def listar_contratos_indicadores(cidades_filtro: Optional[List[str]] = None) -> 
 
 
 def _carregar_segmentos_cidade(contrato_id: str) -> List[Dict[str, Any]]:
-    """Retorna os segmentos da cidade já carregados no banco (importando malha apenas se vazia)."""
+    """Retorna os segmentos da cidade atualizados no banco (reconstruindo antes se rotas .gpkg mudaram)."""
+    db.importar_malha_cidade_se_necessario(contrato_id)
     conn = db.get_connection()
     try:
         rows = conn.execute(
@@ -246,21 +247,6 @@ def _carregar_segmentos_cidade(contrato_id: str) -> List[Dict[str, Any]]:
         ).fetchall()
     finally:
         conn.close()
-
-    if not rows:
-        db.importar_malha_cidade_se_necessario(contrato_id)
-        conn = db.get_connection()
-        try:
-            rows = conn.execute(
-                """
-                SELECT id, setor, setores_json, extensao_m, is_manual, tipo, geom_json
-                FROM segmentos_viarios
-                WHERE contrato_id = ?
-                """,
-                (contrato_id,),
-            ).fetchall()
-        finally:
-            conn.close()
 
     segs: List[Dict[str, Any]] = []
     for r in rows:

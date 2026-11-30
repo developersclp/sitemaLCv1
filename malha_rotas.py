@@ -1129,6 +1129,8 @@ def _gravar_projeto(
                         ],
                     )
                 cur.execute("DELETE FROM auditorias WHERE contrato_id = ?", (contrato_id,))
+                cur.execute("DELETE FROM auditorias_periodo_cache WHERE chave LIKE ?", (f"{contrato_id}:%",))
+                cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = ?", (contrato_id,))
                 if preservar_ids:
                     ph = ",".join("?" * len(preservar_ids))
                     cur.execute(
