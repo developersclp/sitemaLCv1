@@ -40,9 +40,9 @@ from openpyxl.utils import get_column_letter
 import database as db
 import indicadores
 import malha_rotas
-from inlog_service import formatar_placa_hifen, janela_operacional_cidade, normalizar_ascii
+from inlog_service import formatar_placa_hifen, identificar_contrato, janela_operacional_cidade, normalizar_ascii
 
-VERSAO_CACHE_TEMPOS = "v6"
+VERSAO_CACHE_TEMPOS = "v8"
 
 RAIO_FROTA_LOCAL_KM = 65.0
 RAIO_GARAGEM_M = 320.0
@@ -52,6 +52,7 @@ RAIO_SETOR_M = 38.0
 VEL_MAX_GARAGEM_KMH = 20.0
 VEL_MAX_ATERRO_KMH = 42.0
 VEL_MAX_SETOR_KMH = 38.0
+VEL_COLETA_ESTRITA_KMH = 22.0
 VEL_MOVIMENTO_MIN_KMH = 1.5
 MIN_TEMPO_ATERRO_S = 180.0
 MIN_TEMPO_SETOR_TRANSITO_S = 300.0
@@ -60,6 +61,11 @@ MIN_PCT_SETOR_EFETIVO = 0.05
 MAX_GAP_GPS_ATIVO_S = 2700.0  # 45 min max de interpolação contínua em perda de sinal
 HISTERESE_SETOR_MAX_S = 240.0
 HISTERESE_SETOR_MAX_M = 900.0
+HISTERESE_ATERRO_MAX_S = 2400.0
+HISTERESE_ATERRO_MAX_M = 6000.0
+PAUSA_EXTERNA_MIN_S = 600.0
+PAUSA_EXTERNA_MAX_DIST_M = 180.0
+GARAGEM_BORDA_MAX_S = 1800.0
 
 _TERMOS_OPERACAO_ESPECIAL = (
     "ENTULHO",
@@ -73,6 +79,14 @@ _TERMOS_OPERACAO_ESPECIAL = (
     "CACAMBA",
     "POLI",
     "OFICINA",
+)
+_TERMOS_SETOR_NAO_ROTA = _TERMOS_OPERACAO_ESPECIAL + (
+    "DESCARREGO",
+    "TRANSBORDO",
+    "ABASTECIMENTO",
+    "TROCA DE CARRO",
+    "TROCA VEICULO",
+    "TROCA DE VEICULO",
 )
 _GEOFENCE_VERSION_KEY = "painel_tempos_geofences_ver"
 _GEOFENCE_VERSION_VAL = "v5"
@@ -419,10 +433,12 @@ def _indexar_setores_xy(
 
     # Restringe aos setores existentes nas rotas oficiais (ignora trechos de teste/edições órfãs)
     try:
+        rotas_oficiais = malha_rotas.listar_rotas_cidade(contrato_id) or []
         setores_oficiais: Set[str] = {
-            str(r.get("apelido")) for r in (malha_rotas.listar_rotas_cidade(contrato_id) or []) if r.get("apelido")
+            str(r.get("apelido")) for r in rotas_oficiais if r.get("apelido")
         }
     except Exception:
+        rotas_oficiais = []
         setores_oficiais = set()
 
     for seg in segmentos_cidade:
@@ -495,6 +511,46 @@ def _indexar_setores_xy(
             gy = int(math.floor(sy / cell_size))
             sector_grid[(gx, gy)].append((sx, sy, seg_idx, ativos))
 
+    # Indexa apenas na grade temporal (seg_idx = -1) as arestas internas de deslocamento/retorno
+    # dos arquivos .gpkg oficiais ativos, mantendo `segs_ativos` (denominador de cobertura) inalterado.
+    for rota in rotas_oficiais:
+        apelido = str(rota.get("apelido") or "")
+        if not apelido or apelido not in setores_meta:
+            continue
+        try:
+            arestas_rota = malha_rotas.carregar_rota(rota) or []
+        except Exception:
+            continue
+        ativos_r = [apelido]
+        for a in arestas_rota:
+            if a.get("is_collection"):
+                continue
+            coords_a = a.get("coords") or []
+            if len(coords_a) < 2:
+                continue
+            xy_a = [
+                ((float(pt[0]) - ref_lon) * m_per_deg_lon, (float(pt[1]) - ref_lat) * m_per_deg_lat)
+                for pt in coords_a
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2
+            ]
+            if not xy_a:
+                continue
+            amostras_a: List[Tuple[float, float]] = [xy_a[0]]
+            for i in range(len(xy_a) - 1):
+                x1, y1 = xy_a[i]
+                x2, y2 = xy_a[i + 1]
+                dist_a = math.hypot(x2 - x1, y2 - y1)
+                if dist_a > 15.0:
+                    steps_a = int(dist_a // 15.0)
+                    for s_idx in range(1, steps_a + 1):
+                        frac_a = s_idx / (steps_a + 1)
+                        amostras_a.append((x1 + (x2 - x1) * frac_a, y1 + (y2 - y1) * frac_a))
+                amostras_a.append((x2, y2))
+            for sx, sy in amostras_a:
+                gx = int(math.floor(sx / cell_size))
+                gy = int(math.floor(sy / cell_size))
+                sector_grid[(gx, gy)].append((sx, sy, -1, ativos_r))
+
     return segs_ativos, sector_grid, setores_meta
 
 
@@ -524,6 +580,30 @@ def _ponto_perto_de_setor(
     return melhores
 
 
+def _ponto_vizinhanca_setor(
+    x: float,
+    y: float,
+    sector_grid: Dict[Tuple[int, int], List[Tuple[float, float, int, List[str]]]],
+    setor_alvo: str,
+    max_dist_m: float = 650.0,
+) -> bool:
+    """Verifica rapidamente se (x, y) está na vizinhança geográfica de um setor específico."""
+    if not sector_grid or not setor_alvo:
+        return False
+    cell_size = 50.0
+    gx = int(math.floor(x / cell_size))
+    gy = int(math.floor(y / cell_size))
+    r_cells = int(math.ceil(max_dist_m / cell_size))
+    max_sq = max_dist_m * max_dist_m
+    for dx in range(-r_cells, r_cells + 1):
+        for dy in range(-r_cells, r_cells + 1):
+            for sx, sy, _, ativos in sector_grid.get((gx + dx, gy + dy), []):
+                if setor_alvo in ativos:
+                    if ((sx - x) ** 2 + (sy - y) ** 2) <= max_sq:
+                        return True
+    return False
+
+
 def _eh_operacao_especial(texto: str) -> bool:
     up = normalizar_ascii(texto)
     return any(t in up for t in _TERMOS_OPERACAO_ESPECIAL)
@@ -538,9 +618,9 @@ def _calcular_cobertura_espacial_setor_placa(
     rd_por_placa: Optional[Dict[str, Dict[str, Any]]] = None,
     setor_turno: Optional[Dict[str, str]] = None,
     dt_troca: Optional[datetime] = None,
-) -> Tuple[Dict[str, Dict[str, Any]], Dict[Tuple[str, str], float]]:
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """
-    Calcula cobertura física por setor e atribuição exclusiva de metros por placa em cada setor.
+    Calcula cobertura física por setor e métricas de coleta lenta por placa em cada setor.
     A cobertura é calculada SEPARADAMENTE por turno: o GPS do período diurno só credita setores
     diurnos e o GPS noturno só credita setores noturnos (evita que ruas compartilhadas entre um
     setor diurno e um noturno sejam creditadas ao turno errado).
@@ -571,7 +651,7 @@ def _calcular_cobertura_espacial_setor_placa(
     else:
         particoes = [(None, gps_filtrado)]
 
-    segs_por_setor: Dict[str, List[Tuple[float, str, List[str], List[str]]]] = defaultdict(list)
+    segs_por_setor: Dict[str, List[Tuple[Any, float, str, List[str], List[str]]]] = defaultdict(list)
     for turno_p, gps_p in particoes:
         if turno_p is None:
             permitidos: Optional[Set[str]] = None
@@ -595,13 +675,13 @@ def _classificar_segmentos_cobertura(
     ref_lat: float,
     ref_lon: float,
     setores_permitidos: Optional[Set[str]] = None,
-) -> Dict[str, List[Tuple[float, str, List[str], List[str]]]]:
+) -> Dict[str, List[Tuple[Any, float, str, List[str], List[str]]]]:
     """Classifica cada segmento (coletado / manual / falha GPS / omissão) e as placas responsáveis."""
     regras = engine._ler_regras_operacionais()
     pass_grid, dwell_grid, gap_grid, _ = engine._construir_grade_espacial(
         gps_filtrado, ref_lat, ref_lon, regras
     )
-    regras_coleta = {**regras, "vel_passagem_max": VEL_MAX_SETOR_KMH}
+    regras_coleta = {**regras, "vel_passagem_max": VEL_COLETA_ESTRITA_KMH}
     col_pass_grid, _, _, _ = engine._construir_grade_espacial(
         gps_filtrado, ref_lat, ref_lon, regras_coleta
     )
@@ -633,9 +713,10 @@ def _classificar_segmentos_cobertura(
             "cob_pass": cob_pass,
         })
 
-    segs_por_setor: Dict[str, List[Tuple[float, str, List[str], List[str]]]] = defaultdict(list)
+    segs_por_setor: Dict[str, List[Tuple[Any, float, str, List[str], List[str]]]] = defaultdict(list)
     for item in pre_info:
         seg = item["seg"]
+        seg_id = seg["id"]
         ext = seg["extensao_m"]
         amostras = item["amostras"]
         matched_pass = item["matched_pass"]
@@ -701,18 +782,25 @@ def _classificar_segmentos_cobertura(
         for s_nome in seg["setores"]:
             if setores_permitidos is not None and s_nome not in setores_permitidos:
                 continue
-            segs_por_setor[s_nome].append((ext, st, p_resp, p_col_resp))
+            segs_por_setor[s_nome].append((seg_id, ext, st, p_resp, p_col_resp))
 
     return segs_por_setor
 
 
 def _consolidar_cobertura_setores(
-    segs_por_setor: Dict[str, List[Tuple[float, str, List[str], List[str]]]],
+    segs_por_setor: Dict[str, List[Tuple[Any, float, str, List[str], List[str]]]],
     placas_oficiais_setor: Dict[str, Set[str]],
-) -> Tuple[Dict[str, Dict[str, Any]], Dict[Tuple[str, str], float]]:
-    """Consolida km previsto/coletado por setor e atribui metros coletados às placas elegíveis."""
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """
+    Consolida km previsto/coletado por setor e registra métricas de coleta lenta (`<= 22 km/h`)
+    por (setor, placa) sem zerar caminhões secundários por winner-takes-all antes da validação.
+    """
     cobertura_setor: Dict[str, Dict[str, Any]] = {}
-    metros_setor_placa: Dict[Tuple[str, str], float] = defaultdict(float)
+    presenca_col_m: Dict[Tuple[str, str], float] = defaultdict(float)
+    presenca_pass_m: Dict[Tuple[str, str], float] = defaultdict(float)
+    segs_col_por_sp: Dict[Tuple[str, str], List[Tuple[Any, float]]] = defaultdict(list)
+    coletados_por_setor: Dict[str, List[Tuple[Any, float, List[str]]]] = {}
+    metros_atribuidos: Dict[Tuple[str, str], float] = defaultdict(float)
 
     for s_nome, lista in segs_por_setor.items():
         prev_m = 0.0
@@ -720,20 +808,26 @@ def _consolidar_cobertura_setores(
         man_m = 0.0
         fgps_m = 0.0
         omis_m = 0.0
-        presenca_m: Dict[str, float] = defaultdict(float)
-        exclusiva_m: Dict[str, float] = defaultdict(float)
-        coletados_segs: List[Tuple[float, List[str]]] = []
+        pres_lenta_s: Dict[str, float] = defaultdict(float)
+        exclusiva_s: Dict[str, float] = defaultdict(float)
+        coletados_segs: List[Tuple[Any, float, List[str]]] = []
 
-        for ext, st, placas, placas_col_s in lista:
+        for seg_id, ext, st, placas_pass, placas_col_s in lista:
             prev_m += ext
             if st in ("collected", "possible_manual"):
                 col_m += ext
-                pl_atrib = placas_col_s if placas_col_s else placas
-                coletados_segs.append((ext, pl_atrib))
+                for pl in placas_pass:
+                    presenca_pass_m[(s_nome, pl)] += ext
+                # Usa estritamente placas em velocidade de coleta (<= 22 km/h); fallback para manual
+                pl_lenta = placas_col_s if placas_col_s else (placas_pass if st == "possible_manual" else [])
+                for pl in pl_lenta:
+                    presenca_col_m[(s_nome, pl)] += ext
+                    pres_lenta_s[pl] += ext
+                    segs_col_por_sp[(s_nome, pl)].append((seg_id, ext))
+                pl_atrib = pl_lenta if pl_lenta else placas_pass
+                coletados_segs.append((seg_id, ext, pl_atrib))
                 if len(pl_atrib) == 1:
-                    exclusiva_m[pl_atrib[0]] += ext
-                for pl in pl_atrib:
-                    presenca_m[pl] += ext
+                    exclusiva_s[pl_atrib[0]] += ext
                 if st == "possible_manual":
                     man_m += ext
             elif st == "possible_gps_gap":
@@ -741,25 +835,28 @@ def _consolidar_cobertura_setores(
             else:
                 omis_m += ext
 
+        coletados_por_setor[s_nome] = coletados_segs
+
         placas_rd_s = placas_oficiais_setor.get(s_nome, set())
         min_m_req = max(MIN_KM_SETOR_EFETIVO * 1000.0, MIN_PCT_SETOR_EFETIVO * prev_m)
         elegiveis: Set[str] = {
-            pl for pl, pm in presenca_m.items()
-            if (pl in placas_rd_s and pm >= 100.0) or pm >= min_m_req or pm >= 1000.0
+            pl for pl in (set(pres_lenta_s.keys()) | {p for (_, p) in presenca_pass_m if _ == s_nome})
+            if (pl in placas_rd_s and max(pres_lenta_s.get(pl, 0.0), presenca_pass_m.get((s_nome, pl), 0.0)) >= 100.0)
+            or pres_lenta_s.get(pl, 0.0) >= min_m_req
         }
-        if not elegiveis and presenca_m:
-            top_pl = max(presenca_m.keys(), key=lambda p: (1 if p in placas_rd_s else 0, presenca_m[p], exclusiva_m[p]))
-            if presenca_m[top_pl] >= 200.0 or (prev_m > 0 and presenca_m[top_pl] / prev_m >= 0.15):
+        if not elegiveis and pres_lenta_s:
+            top_pl = max(pres_lenta_s.keys(), key=lambda p: (1 if p in placas_rd_s else 0, pres_lenta_s[p], exclusiva_s[p]))
+            if pres_lenta_s[top_pl] >= 200.0 or (prev_m > 0 and pres_lenta_s[top_pl] / prev_m >= 0.12):
                 elegiveis.add(top_pl)
 
-        for ext, placas in coletados_segs:
-            cands = [p for p in placas if p in elegiveis]
+        for _, ext, placas_seg in coletados_segs:
+            cands = [p for p in placas_seg if p in elegiveis]
             if cands:
                 melhor_pl = max(
                     cands,
-                    key=lambda p: (1 if p in placas_rd_s else 0, presenca_m[p], exclusiva_m[p], p),
+                    key=lambda p: (1 if p in placas_rd_s else 0, pres_lenta_s.get(p, 0.0), exclusiva_s.get(p, 0.0), p),
                 )
-                metros_setor_placa[(s_nome, melhor_pl)] += ext
+                metros_atribuidos[(s_nome, melhor_pl)] += ext
 
         cobertura_setor[s_nome] = {
             "km_previsto": round(prev_m / 1000.0, 2),
@@ -772,7 +869,14 @@ def _consolidar_cobertura_setores(
             "total_vias": len(lista),
         }
 
-    return cobertura_setor, metros_setor_placa
+    metricas_sp = {
+        "presenca_col_m": presenca_col_m,
+        "presenca_pass_m": presenca_pass_m,
+        "segs_col_por_sp": segs_col_por_sp,
+        "coletados_por_setor": coletados_por_setor,
+        "metros_atribuidos": metros_atribuidos,
+    }
+    return cobertura_setor, metricas_sp
 
 
 def _resolver_nome_setor_rd(
@@ -781,7 +885,10 @@ def _resolver_nome_setor_rd(
     data_iso: str,
     setores_validos: Set[str],
 ) -> Optional[str]:
-    if not setor_raw or _eh_operacao_especial(setor_raw):
+    if not setor_raw or any(t in normalizar_ascii(setor_raw) for t in _TERMOS_SETOR_NAO_ROTA):
+        return None
+    cid_setor = identificar_contrato(setor_raw)
+    if cid_setor and cid_setor != contrato_id:
         return None
     rota = malha_rotas.resolver_rota_setor(contrato_id, setor_raw, data_iso=data_iso)
     if rota and rota.get("apelido") in setores_validos:
@@ -828,6 +935,8 @@ def _parse_rd_dia(
             "garagem_sinais_dt": [],
             "aterro_sinais_dt": [],
             "coleta_janelas_macro": [],
+            "refeicoes_macro": [],
+            "grupos_cids": set(),
             "controles_reais": 0,
             "registros_brutos": [],
         })
@@ -854,8 +963,13 @@ def _parse_rd_dia(
 
         setor_raw = str(item.get("setor") or "").strip()
         setor_resolvido = _resolver_nome_setor_rd(contrato_id, setor_raw, data_iso, setores_validos)
+        cid_gc = identificar_contrato(item.get("grupoControle") or item.get("macroSetor") or "")
+        if setor_resolvido is None and cid_gc and cid_gc != contrato_id:
+            continue
 
         entry = _garantir_entry(placa)
+        if cid_gc:
+            entry["grupos_cids"].add(cid_gc)
 
         peso_reg = float(item.get("pesoTotalKg") or 0.0)
         entry["peso_total_kg"] += peso_reg
@@ -877,6 +991,7 @@ def _parse_rd_dia(
 
         ini_desc: Optional[datetime] = None
         ini_col: Optional[datetime] = None
+        ini_pausa: Optional[datetime] = None
         ultimo_ticket: Optional[str] = None
         ultimo_peso: float = 0.0
 
@@ -913,9 +1028,16 @@ def _parse_rd_dia(
                 elif valor == "INI COLETA":
                     ini_col = dt_m
                 elif valor == "FIM COLETA" and ini_col:
-                    if dt_m > ini_col:
-                        entry["coleta_janelas_macro"].append((ini_col, dt_m, setor_resolvido or setor_raw))
+                    if dt_m > ini_col and setor_resolvido:
+                        entry["coleta_janelas_macro"].append((ini_col, dt_m, setor_resolvido))
                     ini_col = None
+                elif valor in ("INI REFEICAO", "PEDIDO SOS", "INI SOS"):
+                    ini_pausa = dt_m
+                elif valor in ("FIM REFEICAO", "FIM SOS") and ini_pausa:
+                    dur_p = (dt_m - ini_pausa).total_seconds()
+                    if 0.0 < dur_p <= 10800.0:
+                        entry["refeicoes_macro"].append((ini_pausa, dt_m))
+                    ini_pausa = None
                 elif valor == "INI DESCARGA":
                     ini_desc = dt_m
                     entry["aterro_sinais_dt"].append(dt_m)
@@ -971,6 +1093,9 @@ def _parse_rd_dia(
                 entry["motorista_nome"] = nom_p.strip()
             else:
                 entry["motorista_nome"] = mot_rt
+
+    for entry in por_placa.values():
+        entry["grupos_cids"] = sorted(entry["grupos_cids"])
 
     return por_placa
 
@@ -1208,7 +1333,7 @@ def _descobrir_zonas_cidade(
     return garagens, aterros
 
 
-def _construir_timeline_caminhao(
+def _gerar_blocos_caminhao(
     placa: str,
     pts: List[Dict[str, Any]],
     rd_info: Optional[Dict[str, Any]],
@@ -1219,13 +1344,14 @@ def _construir_timeline_caminhao(
     ref_lon: float,
     dt_ini_op: datetime,
     dt_fim_op: datetime,
-    metros_por_setor_placa: Optional[Dict[str, float]] = None,
+    presenca_col_placa: Optional[Dict[str, float]] = None,
     dt_troca: Optional[datetime] = None,
     setores_meta: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    km_previsto_setor: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, Any]]:
     """
-    Executa a máquina de estados contínua ao longo da janela operacional para um caminhão.
-    Retorna (blocos_timeline, estatisticas_caminhao).
+    Executa a máquina de estados em blocos para um caminhão ao longo da janela operacional,
+    aplicando janelas oficiais RD, histerese de setor/aterro e filtragem de pausas/trânsito.
     """
     cos_lat = math.cos(math.radians(ref_lat))
     m_per_deg_lat = 111320.0
@@ -1236,8 +1362,11 @@ def _construir_timeline_caminhao(
 
     setores_rd = set((rd_info or {}).get("setores_rd") or [])
     descargas_macro = (rd_info or {}).get("descargas_macro") or []
-    m_map = {k: float(v or 0.0) for k, v in (metros_por_setor_placa or {}).items()}
-    setores_confirmados: Set[str] = setores_rd | {s for s, m in m_map.items() if m >= 400.0}
+    coleta_janelas = (rd_info or {}).get("coleta_janelas_macro") or []
+    refeicoes_macro = (rd_info or {}).get("refeicoes_macro") or []
+    pres_map = {k: float(v or 0.0) for k, v in (presenca_col_placa or {}).items()}
+    prev_m_map = {k: float(v or 0.0) * 1000.0 for k, v in (km_previsto_setor or {}).items()}
+    setores_confirmados: Set[str] = setores_rd | {s for s, m in pres_map.items() if m >= 400.0}
 
     # Caso o caminhão não tenha pontos GPS no dia, tenta reconstruir por RD com tempos reais
     if len(pts) < 2:
@@ -1279,7 +1408,9 @@ def _construir_timeline_caminhao(
                     estado_atual = "ATERRO"
                 elif ev1 == "FIM DESCARGA":
                     estado_atual = "TRAJETO"
-                elif ev1 in ("INI REFEICAO", "FIM REFEICAO", "PEDIDO SOS", "INI SOS", "FIM SOS"):
+                elif ev1 in ("INI REFEICAO", "PEDIDO SOS", "INI SOS"):
+                    estado_atual = "PAUSA_IGNORADA"
+                elif ev1 in ("FIM REFEICAO", "FIM SOS"):
                     estado_atual = "TRAJETO"
                 blocos_rd.append({
                     "kind": estado_atual,
@@ -1291,17 +1422,29 @@ def _construir_timeline_caminhao(
                     "parado_s": 0.0 if estado_atual in ("SETOR", "TRAJETO") else dur_s,
                     "dist_m": dist_m,
                 })
-        return _finalizar_blocos_caminhao(placa, blocos_rd, rd_info, dt_ini_op, dt_troca=dt_troca)
-
-    # Passo 1: Classifica cada segmento consecutivo [pts[i], pts[i+1]]
-    segs_raw: List[Dict[str, Any]] = []
-    ultimo_setor: Optional[str] = None
+        return blocos_rd
 
     def _in_descarga(dt_mid: datetime) -> Optional[Dict[str, Any]]:
         for d in descargas_macro:
             if d["inicio"] <= dt_mid <= d["fim"]:
                 return d
         return None
+
+    def _in_refeicao_ou_sos(dt_mid: datetime) -> bool:
+        for t_ini_p, t_fim_p in refeicoes_macro:
+            if t_ini_p <= dt_mid <= t_fim_p:
+                return True
+        return False
+
+    def _setor_janela_coleta_rd(dt_mid: datetime) -> Optional[str]:
+        for t_ini_c, t_fim_c, sc_c in coleta_janelas:
+            if t_ini_c <= dt_mid <= t_fim_c and (not setores_meta or sc_c in setores_meta):
+                return sc_c
+        return None
+
+    # Passo 1: Classifica cada segmento consecutivo [pts[i], pts[i+1]]
+    segs_raw: List[Dict[str, Any]] = []
+    ultimo_setor: Optional[str] = None
 
     for i in range(len(pts) - 1):
         p1 = pts[i]
@@ -1315,12 +1458,10 @@ def _construir_timeline_caminhao(
         dist_m = _haversine_m(p1["_lat"], p1["_lon"], p2["_lat"], p2["_lon"])
         # Proteção contra grandes hiatos de rastreamento (>45min sem sinal fora da garagem ou fim de turno)
         if dt_s > MAX_GAP_GPS_ATIVO_S:
-            # Se ambos os pontos estão na garagem, não consideramos um gap rodoviário, e sim pausa/garagem limitada
             na_gar1 = any(_haversine_m(p1["_lat"], p1["_lon"], g["lat"], g["lon"]) <= RAIO_GARAGEM_M for g in garagens)
             na_gar2 = any(_haversine_m(p2["_lat"], p2["_lon"], g["lat"], g["lon"]) <= RAIO_GARAGEM_M for g in garagens)
             if not (na_gar1 and na_gar2 and dist_m <= 250.0):
                 continue
-            # Limita lacuna longa dentro da garagem a no máximo 15 min se houver salto entre turnos
             if dt_s > 5400.0:
                 continue
 
@@ -1346,12 +1487,13 @@ def _construir_timeline_caminhao(
             and any(_haversine_m(lat_mid, lon_mid, a["lat"], a["lon"]) <= RAIO_ATERRO_M for a in aterros)
         )
 
+        setor_escolhido: Optional[str] = None
         if no_ate:
             kind = "ATERRO"
-            setor_escolhido = None
         elif na_gar:
             kind = "GARAGEM"
-            setor_escolhido = None
+        elif _in_refeicao_ou_sos(dt_mid) and vel_ref <= 5.0:
+            kind = "PAUSA_IGNORADA"
         else:
             x_m, y_m = to_xy(lat_mid, lon_mid)
             cand_setores = _ponto_perto_de_setor(x_m, y_m, sector_grid, RAIO_SETOR_M)
@@ -1361,21 +1503,35 @@ def _construir_timeline_caminhao(
                     setor_escolhido = next(iter(cand_setores.keys()))
                 else:
                     seg_turno = "NOTURNO" if (dt_troca and dt_mid >= dt_troca) else "DIURNO"
+                    fora_janela_transicao = bool(
+                        dt_troca
+                        and (dt_mid < dt_troca - timedelta(minutes=20) or dt_mid >= dt_troca + timedelta(minutes=60))
+                    )
 
-                    def _score_setor(s_cod: str) -> Tuple[int, int, int, int, float]:
+                    def _score_setor(s_cod: str) -> Tuple[int, int, int, int, int, float]:
                         in_conf = 1 if s_cod in setores_confirmados else 0
                         em_rd = 1 if s_cod in setores_rd else 0
                         s_turno = str((setores_meta or {}).get(s_cod, {}).get("turno") or "").upper()
                         turno_comp = 1 if (not s_turno or s_turno == seg_turno) else 0
                         eh_ult = 1 if s_cod == ultimo_setor else 0
-                        return (in_conf, em_rd, turno_comp, eh_ult, -cand_setores[s_cod])
+                        prio_turno = turno_comp if fora_janela_transicao else in_conf
+                        return (prio_turno, in_conf, turno_comp, em_rd, eh_ult, -cand_setores[s_cod])
 
                     setor_escolhido = max(cand_setores.keys(), key=_score_setor)
                 if not setores_confirmados or setor_escolhido in setores_confirmados:
                     ultimo_setor = setor_escolhido
             else:
-                kind = "TRAJETO"
-                setor_escolhido = None
+                set_rd_ativo = _setor_janela_coleta_rd(dt_mid)
+                if (
+                    set_rd_ativo
+                    and vel_ref <= 28.0
+                    and _ponto_vizinhanca_setor(x_m, y_m, sector_grid, set_rd_ativo, 650.0)
+                ):
+                    kind = "SETOR"
+                    setor_escolhido = set_rd_ativo
+                    ultimo_setor = set_rd_ativo
+                else:
+                    kind = "TRAJETO"
 
         em_mov = vel_ref > VEL_MOVIMENTO_MIN_KMH and dist_m > 2.0
         segs_raw.append({
@@ -1393,12 +1549,31 @@ def _construir_timeline_caminhao(
         })
 
     if not segs_raw:
-        return _finalizar_blocos_caminhao(placa, [], rd_info, dt_ini_op, dt_troca=dt_troca)
+        return []
+
+    # Passo 1b: Remove paradas estacionárias longas (>= 10 min fora de setor/garagem/aterro, ex.: almoço) do TRAJETO
+    idx_s = 0
+    n_seg = len(segs_raw)
+    while idx_s < n_seg:
+        s_cur = segs_raw[idx_s]
+        if s_cur["kind"] == "TRAJETO" and (s_cur["vel"] <= 2.5 or s_cur["mov_s"] <= 0.0):
+            j_s = idx_s + 1
+            while j_s < n_seg and segs_raw[j_s]["kind"] == "TRAJETO" and (segs_raw[j_s]["vel"] <= 2.5 or segs_raw[j_s]["mov_s"] <= 0.0):
+                j_s += 1
+            dur_parada = (segs_raw[j_s - 1]["end_dt"] - s_cur["start_dt"]).total_seconds()
+            desloc_net = _haversine_m(s_cur["lat"], s_cur["lon"], segs_raw[j_s - 1]["lat"], segs_raw[j_s - 1]["lon"])
+            if dur_parada >= PAUSA_EXTERNA_MIN_S and desloc_net <= PAUSA_EXTERNA_MAX_DIST_M:
+                for k_p in range(idx_s, j_s):
+                    segs_raw[k_p]["kind"] = "PAUSA_IGNORADA"
+                    segs_raw[k_p]["setor"] = None
+            idx_s = j_s
+        else:
+            idx_s += 1
 
     # Passo 2: Agrupa segmentos adjacentes de mesmo (kind, setor)
     blocos = _agrupar_blocos(segs_raw)
 
-    # Passo 3: Histerese de Setor (se saiu rapidamente <= 4 min e < 900m entre blocos do mesmo setor, absorve como SETOR)
+    # Passo 3: Histerese de Setor (absorve manobras, vielas e retornos dentro do mesmo setor sem visita a aterro/garagem)
     alterado = True
     while alterado:
         alterado = False
@@ -1406,28 +1581,26 @@ def _construir_timeline_caminhao(
         idx = 0
         while idx < len(blocos):
             b = blocos[idx]
-            if (
-                b["kind"] == "TRAJETO"
-                and b["dur_s"] <= HISTERESE_SETOR_MAX_S
-                and b["dist_m"] <= HISTERESE_SETOR_MAX_M
-                and len(novos) > 0
-                and idx + 1 < len(blocos)
-            ):
+            if b["kind"] == "TRAJETO" and len(novos) > 0 and idx + 1 < len(blocos):
                 prev_b = novos[-1]
                 next_b = blocos[idx + 1]
                 if prev_b["kind"] == "SETOR" and next_b["kind"] == "SETOR" and prev_b["setor"] == next_b["setor"]:
-                    b_conv = dict(b)
-                    b_conv["kind"] = "SETOR"
-                    b_conv["setor"] = prev_b["setor"]
-                    novos.append(b_conv)
-                    idx += 1
-                    alterado = True
-                    continue
+                    vel_med_gap = (float(b["dist_m"]) / max(1.0, float(b["dur_s"]))) * 3.6
+                    eh_curto = b["dur_s"] <= 360.0 and b["dist_m"] <= 1200.0
+                    eh_manobra_lenta = b["dur_s"] <= 2600.0 and b["dist_m"] <= 5500.0 and vel_med_gap <= 20.0
+                    if eh_curto or eh_manobra_lenta:
+                        b_conv = dict(b)
+                        b_conv["kind"] = "SETOR"
+                        b_conv["setor"] = prev_b["setor"]
+                        novos.append(b_conv)
+                        idx += 1
+                        alterado = True
+                        continue
             novos.append(b)
             idx += 1
         blocos = _agrupar_blocos(novos)
 
-    # Passo 4: Remove passagens rápidas (<3 min) por perímetro de aterro sem macro RD (apenas trânsito na rodovia)
+    # Passo 4: Remove passagens rápidas (<3 min) por perímetro de aterro sem macro RD e aplica histerese no complexo do aterro
     blocos_limpos_ate: List[Dict[str, Any]] = []
     for b in blocos:
         if b["kind"] == "ATERRO" and b["dur_s"] < MIN_TEMPO_ATERRO_S:
@@ -1440,54 +1613,106 @@ def _construir_timeline_caminhao(
         blocos_limpos_ate.append(b)
     blocos = _agrupar_blocos(blocos_limpos_ate)
 
-    # Passo 5: Remove passagens/trânsito por setores sem coleta efetiva (restringe a setores_confirmados ou coleta consistente)
+    alterado_ate = True
+    while alterado_ate:
+        alterado_ate = False
+        novos_ate: List[Dict[str, Any]] = []
+        idx = 0
+        while idx < len(blocos):
+            b = blocos[idx]
+            if (
+                b["kind"] in ("TRAJETO", "PAUSA_IGNORADA")
+                and b["dur_s"] <= HISTERESE_ATERRO_MAX_S
+                and b["dist_m"] <= HISTERESE_ATERRO_MAX_M
+                and len(novos_ate) > 0
+                and idx + 1 < len(blocos)
+            ):
+                prev_a = novos_ate[-1]
+                next_a = blocos[idx + 1]
+                if prev_a["kind"] == "ATERRO" and next_a["kind"] == "ATERRO":
+                    novos_ate.append({**b, "kind": "ATERRO", "setor": None})
+                    idx += 1
+                    alterado_ate = True
+                    continue
+            novos_ate.append(b)
+            idx += 1
+        blocos = _agrupar_blocos(novos_ate)
+
+    # Passo 5: Remove passagens/trânsito em turno oposto antes da avaliação de assinatura de coleta
+    blocos_edge: List[Dict[str, Any]] = []
+    for b in blocos:
+        if b["kind"] == "SETOR" and b.get("setor"):
+            s_c = b["setor"]
+            dur_b = float(b["dur_s"])
+            s_turno = str((setores_meta or {}).get(s_c, {}).get("turno") or "").upper()
+            b_mid = b["start_dt"] + timedelta(seconds=dur_b * 0.5)
+            em_macro_setor = _setor_janela_coleta_rd(b_mid) == s_c
+            wrong_shift = bool(
+                dt_troca
+                and (not em_macro_setor)
+                and (
+                    (s_turno == "DIURNO" and b_mid >= dt_troca + timedelta(minutes=90))
+                    or (s_turno == "NOTURNO" and b_mid <= dt_troca - timedelta(minutes=60))
+                )
+            )
+            if wrong_shift:
+                blocos_edge.append({**b, "kind": "TRAJETO", "setor": None})
+                continue
+        blocos_edge.append(b)
+    blocos = _agrupar_blocos(blocos_edge)
+
+    # Passo 5b: Remove setores de mero trânsito (exige vínculo RD com presença ou assinatura real de coleta lenta)
     tempo_por_setor_raw: Dict[str, float] = defaultdict(float)
+    max_bloco_setor: Dict[str, float] = defaultdict(float)
     dist_por_setor: Dict[str, float] = defaultdict(float)
     mov_por_setor: Dict[str, float] = defaultdict(float)
     for b in blocos:
         if b["kind"] == "SETOR" and b.get("setor"):
             s_c = b["setor"]
-            tempo_por_setor_raw[s_c] += float(b["dur_s"])
+            dur_b = float(b["dur_s"])
+            tempo_por_setor_raw[s_c] += dur_b
+            if dur_b > max_bloco_setor[s_c]:
+                max_bloco_setor[s_c] = dur_b
             dist_por_setor[s_c] += float(b["dist_m"])
             mov_por_setor[s_c] += float(b["mov_s"])
 
     setores_transito: Set[str] = set()
     for s_c, t_s in tempo_por_setor_raw.items():
         if s_c in setores_rd:
-            if m_map.get(s_c, 0.0) >= 100.0:
+            if pres_map.get(s_c, 0.0) >= 100.0 or t_s >= 300.0:
                 continue
             setores_transito.add(s_c)
             continue
-        # Sem vínculo oficial no RD Inlog: exige coleta física comprovada (>= 500 m) e permanência >= 10 min
-        if not (m_map.get(s_c, 0.0) >= MIN_KM_SETOR_EFETIVO * 1000.0 and t_s >= 600.0):
+        prev_s_m = prev_m_map.get(s_c, 0.0)
+        min_pres_req = 600.0 if (0.0 < prev_s_m < 4500.0) else max(900.0, 0.12 * prev_s_m)
+        mov_s_tot = mov_por_setor.get(s_c, 0.0)
+        vel_med_bl = (dist_por_setor.get(s_c, 0.0) / 1000.0) / max(0.05, mov_s_tot / 3600.0)
+        assinatura_coleta = (
+            pres_map.get(s_c, 0.0) >= min_pres_req
+            and t_s >= 1200.0
+            and max_bloco_setor.get(s_c, 0.0) >= 720.0
+            and vel_med_bl <= 17.5
+        )
+        if not assinatura_coleta:
             setores_transito.add(s_c)
+
     if setores_transito:
         blocos = _agrupar_blocos([
             ({**b, "kind": "TRAJETO", "setor": None} if (b["kind"] == "SETOR" and b.get("setor") in setores_transito) else b)
             for b in blocos
         ])
 
-    # Passo 5b: Converte passagens isoladas em turno oposto ou toques na porta da garagem/aterro para TRAJETO
+    # Passo 5c: Limpa toques breves na porta de garagem/aterro e re-aplica validação após limpeza de borda
     tot_setor_pos: Dict[str, float] = defaultdict(float)
     for b in blocos:
         if b["kind"] == "SETOR" and b.get("setor"):
             tot_setor_pos[b["setor"]] += float(b["dur_s"])
 
-    blocos_edge: List[Dict[str, Any]] = []
+    blocos_borda: List[Dict[str, Any]] = []
     for idx_b, b in enumerate(blocos):
         if b["kind"] == "SETOR" and b.get("setor"):
             s_c = b["setor"]
             dur_b = float(b["dur_s"])
-            s_turno = str((setores_meta or {}).get(s_c, {}).get("turno") or "").upper()
-            b_mid = b["start_dt"] + timedelta(seconds=dur_b * 0.5)
-            wrong_shift = bool(
-                dt_troca
-                and dur_b <= 600.0
-                and (
-                    (s_turno == "DIURNO" and b_mid >= dt_troca + timedelta(hours=2))
-                    or (s_turno == "NOTURNO" and b_mid <= dt_troca - timedelta(hours=1))
-                )
-            )
             prev_k = blocos[idx_b - 1]["kind"] if idx_b > 0 else "GARAGEM"
             next_k = blocos[idx_b + 1]["kind"] if idx_b + 1 < len(blocos) else "GARAGEM"
             gate_touch = (
@@ -1499,28 +1724,70 @@ def _construir_timeline_caminhao(
                     or (prev_k == "TRAJETO" and next_k in ("GARAGEM", "ATERRO"))
                 )
             )
-            if wrong_shift or gate_touch:
-                blocos_edge.append({**b, "kind": "TRAJETO", "setor": None})
+            if gate_touch:
+                blocos_borda.append({**b, "kind": "TRAJETO", "setor": None})
                 continue
-        blocos_edge.append(b)
-    blocos = _agrupar_blocos(blocos_edge)
+        blocos_borda.append(b)
+    blocos = _agrupar_blocos(blocos_borda)
 
-    # Passo 5c: Remove resíduos curtos (< 10 min) em setores sem vínculo RD que sobraram após limpeza de bordas
-    tot_rem: Dict[str, float] = defaultdict(float)
-    for b in blocos:
-        if b["kind"] == "SETOR" and b.get("setor"):
-            tot_rem[b["setor"]] += float(b["dur_s"])
-    setores_residuais = {
-        s_c for s_c, dur_t in tot_rem.items()
-        if s_c not in setores_rd and (dur_t < 600.0 or m_map.get(s_c, 0.0) < MIN_KM_SETOR_EFETIVO * 1000.0)
-    }
-    if setores_residuais:
-        blocos = _agrupar_blocos([
-            ({**b, "kind": "TRAJETO", "setor": None} if (b["kind"] == "SETOR" and b.get("setor") in setores_residuais) else b)
-            for b in blocos
-        ])
+    # Passo 5d: Histerese intra-setor final após remoção de falsos setores de passagem
+    alterado_pos = True
+    while alterado_pos:
+        alterado_pos = False
+        novos_pos: List[Dict[str, Any]] = []
+        idx = 0
+        while idx < len(blocos):
+            b = blocos[idx]
+            if b["kind"] == "TRAJETO" and len(novos_pos) > 0 and idx + 1 < len(blocos):
+                prev_b = novos_pos[-1]
+                next_b = blocos[idx + 1]
+                if prev_b["kind"] == "SETOR" and next_b["kind"] == "SETOR" and prev_b["setor"] == next_b["setor"]:
+                    vel_med_gap = (float(b["dist_m"]) / max(1.0, float(b["dur_s"]))) * 3.6
+                    if (b["dur_s"] <= 360.0 and b["dist_m"] <= 1200.0) or (
+                        b["dur_s"] <= 2600.0 and b["dist_m"] <= 5500.0 and vel_med_gap <= 20.0
+                    ):
+                        novos_pos.append({**b, "kind": "SETOR", "setor": prev_b["setor"]})
+                        idx += 1
+                        alterado_pos = True
+                        continue
+            novos_pos.append(b)
+            idx += 1
+        blocos = _agrupar_blocos(novos_pos)
 
-    # Passo 6: Classifica sub-tipos de GARAGEM e TRAJETO (separando Diurno e Noturno)
+    return blocos
+
+
+def _construir_timeline_caminhao(
+    placa: str,
+    pts: List[Dict[str, Any]],
+    rd_info: Optional[Dict[str, Any]],
+    garagens: List[Dict[str, Any]],
+    aterros: List[Dict[str, Any]],
+    sector_grid: Dict[Tuple[int, int], List[Tuple[float, float, int, List[str]]]],
+    ref_lat: float,
+    ref_lon: float,
+    dt_ini_op: datetime,
+    dt_fim_op: datetime,
+    metros_por_setor_placa: Optional[Dict[str, float]] = None,
+    dt_troca: Optional[datetime] = None,
+    setores_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Executa a geração de blocos e finalização completa da timeline para um caminhão."""
+    blocos = _gerar_blocos_caminhao(
+        placa=placa,
+        pts=pts,
+        rd_info=rd_info,
+        garagens=garagens,
+        aterros=aterros,
+        sector_grid=sector_grid,
+        ref_lat=ref_lat,
+        ref_lon=ref_lon,
+        dt_ini_op=dt_ini_op,
+        dt_fim_op=dt_fim_op,
+        presenca_col_placa=metros_por_setor_placa,
+        dt_troca=dt_troca,
+        setores_meta=setores_meta,
+    )
     return _finalizar_blocos_caminhao(placa, blocos, rd_info, dt_ini_op, dt_troca=dt_troca)
 
 
@@ -1597,35 +1864,55 @@ def _finalizar_blocos_caminhao(
             "viagens_aterro": [],
         }
 
-    # Divide blocos de TRAJETO que cruzam o limite Diurno -> Noturno (dt_troca)
-    if dt_troca is not None:
-        blocos_split: List[Dict[str, Any]] = []
-        for b in blocos:
-            if b["kind"] == "TRAJETO" and b["start_dt"] < dt_troca < b["end_dt"]:
-                tot_span = (b["end_dt"] - b["start_dt"]).total_seconds()
-                if tot_span > 0:
-                    frac1 = (dt_troca - b["start_dt"]).total_seconds() / tot_span
-                    frac2 = 1.0 - frac1
-                    b1 = {
-                        **b,
+    # Divide blocos de TRAJETO que cruzam o limite Diurno -> Noturno (dt_troca),
+    # limita pausas longas na garagem e remove PAUSA_IGNORADA do cômputo operacional.
+    blocos_prep: List[Dict[str, Any]] = []
+    indices_prod_raw = [i for i, b in enumerate(blocos) if b["kind"] in ("SETOR", "ATERRO")]
+    prim_raw = indices_prod_raw[0] if indices_prod_raw else None
+    ult_raw = indices_prod_raw[-1] if indices_prod_raw else None
+
+    for idx_b, b in enumerate(blocos):
+        if b["kind"] == "PAUSA_IGNORADA":
+            continue
+        b_copy = dict(b)
+        if b_copy["kind"] == "GARAGEM" and float(b_copy["dur_s"]) > GARAGEM_BORDA_MAX_S:
+            # Limita espera ociosa pré-saída, pós-retorno e inter-turno na garagem para não inflar jornada
+            ratio_dist = GARAGEM_BORDA_MAX_S / float(b_copy["dur_s"])
+            if prim_raw is not None and idx_b < prim_raw:
+                b_copy["start_dt"] = b_copy["end_dt"] - timedelta(seconds=GARAGEM_BORDA_MAX_S)
+            else:
+                b_copy["end_dt"] = b_copy["start_dt"] + timedelta(seconds=GARAGEM_BORDA_MAX_S)
+            b_copy["dur_s"] = GARAGEM_BORDA_MAX_S
+            b_copy["parado_s"] = min(float(b_copy["parado_s"]), GARAGEM_BORDA_MAX_S)
+            b_copy["mov_s"] = max(0.0, GARAGEM_BORDA_MAX_S - float(b_copy["parado_s"]))
+            b_copy["dist_m"] = float(b_copy["dist_m"]) * ratio_dist
+
+        if dt_troca is not None and b_copy["kind"] == "TRAJETO" and b_copy["start_dt"] < dt_troca < b_copy["end_dt"]:
+            tot_span = (b_copy["end_dt"] - b_copy["start_dt"]).total_seconds()
+            if tot_span > 0:
+                frac1 = (dt_troca - b_copy["start_dt"]).total_seconds() / tot_span
+                frac2 = 1.0 - frac1
+                blocos_prep.extend([
+                    {
+                        **b_copy,
                         "end_dt": dt_troca,
-                        "dur_s": float(b["dur_s"]) * frac1,
-                        "mov_s": float(b["mov_s"]) * frac1,
-                        "parado_s": float(b["parado_s"]) * frac1,
-                        "dist_m": float(b["dist_m"]) * frac1,
-                    }
-                    b2 = {
-                        **b,
+                        "dur_s": float(b_copy["dur_s"]) * frac1,
+                        "mov_s": float(b_copy["mov_s"]) * frac1,
+                        "parado_s": float(b_copy["parado_s"]) * frac1,
+                        "dist_m": float(b_copy["dist_m"]) * frac1,
+                    },
+                    {
+                        **b_copy,
                         "start_dt": dt_troca,
-                        "dur_s": float(b["dur_s"]) * frac2,
-                        "mov_s": float(b["mov_s"]) * frac2,
-                        "parado_s": float(b["parado_s"]) * frac2,
-                        "dist_m": float(b["dist_m"]) * frac2,
-                    }
-                    blocos_split.extend([b1, b2])
-                    continue
-            blocos_split.append(b)
-        blocos = blocos_split
+                        "dur_s": float(b_copy["dur_s"]) * frac2,
+                        "mov_s": float(b_copy["mov_s"]) * frac2,
+                        "parado_s": float(b_copy["parado_s"]) * frac2,
+                        "dist_m": float(b_copy["dist_m"]) * frac2,
+                    },
+                ])
+                continue
+        blocos_prep.append(b_copy)
+    blocos = blocos_prep
 
     indices_prod = [i for i, b in enumerate(blocos) if b["kind"] in ("SETOR", "ATERRO")]
     primeiro_prod = indices_prod[0] if indices_prod else None
@@ -1893,11 +2180,11 @@ def _finalizar_blocos_caminhao(
         if chegada_gar_dt is None:
             chegada_gar_dt = blocos[-1]["end_dt"]
 
-    # Fallback para sinal oficial SAIDA/CHEGADA GARAGEM do RD caso não houvesse bloco GARAGEM antes
+    # Complementa saida_gar_dt / chegada_gar_dt com macros oficiais RD sem sobrescrever retorno mais tarde
     for tipo_g, dt_g in (rd_info or {}).get("garagem_sinais_dt") or []:
-        if tipo_g == "SAIDA GARAGEM" and saida_gar_dt is None:
+        if tipo_g == "SAIDA GARAGEM" and (saida_gar_dt is None or dt_g < saida_gar_dt):
             saida_gar_dt = dt_g
-        elif tipo_g == "CHEGADA GARAGEM":
+        elif tipo_g == "CHEGADA GARAGEM" and (chegada_gar_dt is None or dt_g > chegada_gar_dt):
             chegada_gar_dt = dt_g
 
     setores_dt_ini = [v["entrada_dt"] for v in setores_tempo.values()]
@@ -2086,6 +2373,7 @@ def _montar_dia_sem_agendamento(
             "hora_media_saida_diurno": "--:--",
             "hora_media_saida_noturno": "--:--",
             "caminhoes_ativos": 0,
+            "turnos_operados": 0,
             "setores_previstos": 0,
             "setores_executados": 0,
             "setores_concluidos": 0,
@@ -2116,6 +2404,7 @@ def _montar_dia_sem_agendamento(
             "duracao_janela_media_setor_s": 0.0,
             "tempo_trajeto_total_s": 0.0,
             "tempo_trajeto_medio_caminhao_s": 0.0,
+            "tempo_trajeto_medio_turno_s": 0.0,
             "tempo_trajeto_diurno_s": 0.0,
             "tempo_trajeto_noturno_s": 0.0,
             "pct_tempo_trajeto_diurno": 0.0,
@@ -2271,6 +2560,44 @@ def calcular_painel_dia_cidade(
                 for pl_rej in pl_ext_rej:
                     rd_por_placa.pop(pl_rej, None)
 
+    # Rejeita placas com RD apontando setor da cidade, mas cujo GPS atual/grupo pertence a outro contrato
+    placas_sem_gps = sorted(set(rd_por_placa.keys()) - set(gps_filtrado.keys()) - placas_rejeitadas)
+    if placas_sem_gps:
+        conn_rt = None
+        rt_locs: Dict[str, Tuple[str, float, float]] = {}
+        try:
+            conn_rt = db.get_connection()
+            phs_rt = ",".join(["?"] * len(placas_sem_gps))
+            for r_rt in conn_rt.execute(
+                f"SELECT placa, contrato_id, latitude, longitude FROM inlog_veiculos_tempo_real WHERE placa IN ({phs_rt})",
+                placas_sem_gps,
+            ).fetchall():
+                rt_locs[str(r_rt["placa"])] = (
+                    str(r_rt["contrato_id"] or "").lower().strip(),
+                    float(r_rt["latitude"] or 0.0),
+                    float(r_rt["longitude"] or 0.0),
+                )
+        except Exception:
+            rt_locs = {}
+        finally:
+            if conn_rt is not None:
+                conn_rt.close()
+
+        for pl_s in placas_sem_gps:
+            info_s = rd_por_placa.get(pl_s) or {}
+            grupos_s = info_s.get("grupos_cids") or []
+            rejeitar = bool(grupos_s and cid not in grupos_s)
+            if not rejeitar and pl_s in rt_locs:
+                cid_rt, lat_rt, lon_rt = rt_locs[pl_s]
+                if lat_rt != 0.0 and lon_rt != 0.0:
+                    if _haversine_m(ref_lat, ref_lon, lat_rt, lon_rt) > RAIO_FROTA_LOCAL_KM * 1000.0:
+                        rejeitar = True
+                elif cid_rt and cid_rt != cid:
+                    rejeitar = True
+            if rejeitar:
+                rd_por_placa.pop(pl_s, None)
+                placas_rejeitadas.add(pl_s)
+
     rd_placas_por_setor: Dict[str, Set[str]] = defaultdict(set)
     for pl_rd, info_rd in rd_por_placa.items():
         for sc_rd in info_rd.get("setores_rd") or []:
@@ -2319,17 +2646,117 @@ def calcular_painel_dia_cidade(
             for sc_rd in info_rd.get("setores_rd") or []:
                 rd_placas_por_setor[sc_rd].add(pl_rd)
 
-    cobertura_setor, metros_setor_placa = _calcular_cobertura_espacial_setor_placa(
+    cobertura_setor, metricas_col_sp = _calcular_cobertura_espacial_setor_placa(
         engine, gps_filtrado, segs_ativos, ref_lat, ref_lon, rd_por_placa=rd_por_placa,
         setor_turno={k: str(v.get("turno") or "DIURNO") for k, v in setores_meta.items()},
         dt_troca=dt_troca,
     )
+    presenca_col_m = metricas_col_sp["presenca_col_m"]
+    segs_col_por_sp = metricas_col_sp["segs_col_por_sp"]
+    coletados_por_setor = metricas_col_sp["coletados_por_setor"]
+    metros_setor_placa: Dict[Tuple[str, str], float] = defaultdict(float, metricas_col_sp["metros_atribuidos"])
+    km_prev_setor_map = {s_k: float(c_v.get("km_previsto") or 0.0) for s_k, c_v in cobertura_setor.items()}
 
     garagens, aterros = _descobrir_zonas_cidade(
         cid, gps_filtrado, rd_por_placa, sector_grid, ref_lat, ref_lon
     )
 
-    # Executa máquina de estados para cada caminhão ativo
+    # Estágio 1: Gera blocos brutos validados individualmente por caminhão
+    blocos_por_placa: Dict[str, List[Dict[str, Any]]] = {}
+    for placa in todas_placas_ativas:
+        pts = gps_filtrado.get(placa, [])
+        rd_p = rd_por_placa.get(placa)
+        pres_pl = {s_k: m_v for (s_k, pl_k), m_v in presenca_col_m.items() if pl_k == placa}
+        blocos_por_placa[placa] = _gerar_blocos_caminhao(
+            placa=placa,
+            pts=pts,
+            rd_info=rd_p,
+            garagens=garagens,
+            aterros=aterros,
+            sector_grid=sector_grid,
+            ref_lat=ref_lat,
+            ref_lon=ref_lon,
+            dt_ini_op=dt_ini_op,
+            dt_fim_op=dt_fim_op,
+            presenca_col_placa=pres_pl,
+            dt_troca=dt_troca,
+            setores_meta=setores_meta,
+            km_previsto_setor=km_prev_setor_map,
+        )
+
+    # Estágio 2: Validação cruzada de Apoio por Setor (impede passagem compartilhada virar Apoio falso)
+    setor_placas_blocos: Dict[str, Dict[str, float]] = defaultdict(dict)
+    for pl, blks in blocos_por_placa.items():
+        for b in blks:
+            if b["kind"] == "SETOR" and b.get("setor"):
+                sc = b["setor"]
+                setor_placas_blocos[sc][pl] = setor_placas_blocos[sc].get(pl, 0.0) + float(b["dur_s"])
+
+    placas_invalidas_setor: Dict[str, Set[str]] = defaultdict(set)
+    for sc, dur_map in setor_placas_blocos.items():
+        cands_sc = list(dur_map.keys())
+        if not cands_sc:
+            continue
+        placas_rd_sc = rd_placas_por_setor.get(sc, set())
+        prev_m_sc = km_prev_setor_map.get(sc, 0.0) * 1000.0
+        pl_pri = max(
+            cands_sc,
+            key=lambda p: (1 if p in placas_rd_sc else 0, presenca_col_m.get((sc, p), 0.0), dur_map.get(p, 0.0), p),
+        )
+        segs_pri_ids = {sid for sid, _ in segs_col_por_sp.get((sc, pl_pri), [])}
+        pri_cob_alta = prev_m_sc > 0.0 and presenca_col_m.get((sc, pl_pri), 0.0) >= 0.88 * prev_m_sc
+        validas_sc: Set[str] = {pl_pri}
+        for pl_sec in cands_sc:
+            if pl_sec == pl_pri:
+                continue
+            if pl_sec in placas_rd_sc:
+                validas_sc.add(pl_sec)
+                continue
+            dur_sec = dur_map.get(pl_sec, 0.0)
+            pres_sec = presenca_col_m.get((sc, pl_sec), 0.0)
+            if pri_cob_alta:
+                # Principal já cobriu >=88% do setor: exige coleta pesada (>=1h e >=2.5 km) para não aceitar trânsito de acesso
+                if dur_sec >= 3600.0 and pres_sec >= 2500.0:
+                    validas_sc.add(pl_sec)
+                else:
+                    placas_invalidas_setor[pl_sec].add(sc)
+                continue
+            excl_m = sum(ext for sid, ext in segs_col_por_sp.get((sc, pl_sec), []) if sid not in segs_pri_ids)
+            min_excl_req = 500.0 if (0.0 < prev_m_sc < 4500.0) else 1000.0
+            repasse_comercial = dur_sec >= 3600.0 and pres_sec >= 3000.0
+            if excl_m >= min_excl_req or repasse_comercial:
+                validas_sc.add(pl_sec)
+            else:
+                placas_invalidas_setor[pl_sec].add(sc)
+
+        # Recalcula atribuição justa de km coletado entre as placas validadas deste setor
+        for (_, pl_old) in [k for k in list(metros_setor_placa.keys()) if k[0] == sc]:
+            metros_setor_placa.pop((sc, pl_old), None)
+        segs_col_sc = coletados_por_setor.get(sc) or []
+        for _, ext_s, pls_seg in segs_col_sc:
+            cands_seg = [p for p in pls_seg if p in validas_sc]
+            if not cands_seg:
+                continue
+            if len(cands_seg) == 1:
+                metros_setor_placa[(sc, cands_seg[0])] += ext_s
+            else:
+                # Prefere Apoio legitimado quando dividindo apenas com quem também atuou; caso contrário Principal
+                cands_ord = sorted(
+                    cands_seg,
+                    key=lambda p: (1 if p == pl_pri else 0, 1 if p in placas_rd_sc else 0, presenca_col_m.get((sc, p), 0.0), p),
+                    reverse=True,
+                )
+                metros_setor_placa[(sc, cands_ord[0])] += ext_s
+
+    for pl_inv, sets_inv in placas_invalidas_setor.items():
+        blks_orig = blocos_por_placa.get(pl_inv) or []
+        blks_corr = _agrupar_blocos([
+            ({**b, "kind": "TRAJETO", "setor": None} if (b["kind"] == "SETOR" and b.get("setor") in sets_inv) else b)
+            for b in blks_orig
+        ])
+        blocos_por_placa[pl_inv] = blks_corr
+
+    # Executa finalização para cada caminhão ativo
     caminhoes_out: List[Dict[str, Any]] = []
     viagens_aterro_all: List[Dict[str, Any]] = []
     setor_caminhao_stats: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -2350,24 +2777,15 @@ def calcular_painel_dia_cidade(
     for placa in todas_placas_ativas:
         pts = gps_filtrado.get(placa, [])
         rd_p = rd_por_placa.get(placa)
-        m_placa = {s_k: m_v for (s_k, pl_k), m_v in metros_setor_placa.items() if pl_k == placa}
-        timeline, st = _construir_timeline_caminhao(
+        timeline, st = _finalizar_blocos_caminhao(
             placa=placa,
-            pts=pts,
+            blocos=blocos_por_placa.get(placa, []),
             rd_info=rd_p,
-            garagens=garagens,
-            aterros=aterros,
-            sector_grid=sector_grid,
-            ref_lat=ref_lat,
-            ref_lon=ref_lon,
             dt_ini_op=dt_ini_op,
-            dt_fim_op=dt_fim_op,
-            metros_por_setor_placa=m_placa,
             dt_troca=dt_troca,
-            setores_meta=setores_meta,
         )
-        # Ignora caminhões sem jornada ou parados o dia inteiro apenas na garagem (evita métricas 00h00)
-        if st["jornada_total_s"] <= 0.0 or (st["tempo_setor_s"] <= 0.0 and st["tempo_aterro_s"] <= 0.0 and not st["viagens_aterro"]):
+        # Ignora caminhões sem coleta na cidade (evita falsos ativos de cidades vizinhas usando o mesmo aterro)
+        if st["jornada_total_s"] <= 0.0 or (st["tempo_setor_s"] <= 0.0 and not (rd_p or {}).get("setores_rd")):
             continue
 
         # Preenche curva de atividade horária por hora da janela operacional
@@ -2473,10 +2891,15 @@ def calcular_painel_dia_cidade(
         vel_trajeto = round(st["km_trajeto"] / (tempo_traj_s / 3600.0), 1) if tempo_traj_s > 60.0 else 0.0
         tel_p = tel_map.get(placa, {})
 
-        # Turno predominante do caminhão pelo horário de saída ou setores atendidos
-        turnos_set = [sa["turno"] for sa in setores_atendidos_veic]
-        if turnos_set:
-            turno_veic = Counter(turnos_set).most_common(1)[0][0]
+        # Turno predominante do caminhão (suporta dupla jornada 'AMBOS' quando atua nos dois turnos)
+        tempo_por_turno: Dict[str, float] = defaultdict(float)
+        for sa in setores_atendidos_veic:
+            t_sa = str(sa.get("turno") or "DIURNO").upper()
+            tempo_por_turno[t_sa] += float(sa.get("tempo_s") or 0.0)
+        if tempo_por_turno.get("DIURNO", 0.0) >= 1800.0 and tempo_por_turno.get("NOTURNO", 0.0) >= 1800.0:
+            turno_veic = "AMBOS"
+        elif tempo_por_turno:
+            turno_veic = max(tempo_por_turno.keys(), key=lambda t_k: tempo_por_turno[t_k])
         elif st["saida_garagem_dt"] and st["saida_garagem_dt"].hour >= 16:
             turno_veic = "NOTURNO"
         else:
@@ -2690,6 +3113,7 @@ def calcular_painel_dia_cidade(
 
     # Consolida resumo executivo do dia
     n_cam = len(caminhoes_out)
+    n_turnos_op = sum(2 if c.get("turno") == "AMBOS" else 1 for c in caminhoes_out)
     set_com_exec = [s for s in setores_out if s["qtd_caminhoes"] > 0]
     n_set_exec = len(set_com_exec)
 
@@ -2735,8 +3159,15 @@ def calcular_painel_dia_cidade(
     pct_cob_geral = round(tot_km_col_set / tot_km_prev_set * 100.0, 1) if tot_km_prev_set > 0 else 0.0
 
     saidas_s = [c["saida_garagem_s"] for c in caminhoes_out if c["saida_garagem_s"] is not None]
-    saidas_diurno = [c["saida_garagem_s"] for c in caminhoes_out if c["saida_garagem_s"] is not None and c["turno"] == "DIURNO"]
-    saidas_noturno = [c["saida_garagem_s"] for c in caminhoes_out if c["saida_garagem_s"] is not None and c["turno"] == "NOTURNO"]
+    saidas_diurno = [
+        c["saida_garagem_s"] for c in caminhoes_out
+        if c["saida_garagem_s"] is not None
+        and (c["turno"] == "DIURNO" or (c["turno"] == "AMBOS" and float(c["saida_garagem_s"]) < 36000.0))
+    ]
+    saidas_noturno = [
+        c["saida_garagem_s"] for c in caminhoes_out
+        if c["saida_garagem_s"] is not None and c["turno"] == "NOTURNO"
+    ]
 
     dur_janela_setores = sum(s["duracao_janela_s"] for s in set_com_exec)
     dur_efetiva_setores = sum(s["tempo_efetivo_s"] for s in set_com_exec)
@@ -2774,6 +3205,7 @@ def calcular_painel_dia_cidade(
             [(dt_ini_op + timedelta(seconds=s)).hour * 3600 + (dt_ini_op + timedelta(seconds=s)).minute * 60 for s in saidas_noturno]
         ) or "--:--",
         "caminhoes_ativos": n_cam,
+        "turnos_operados": n_turnos_op,
         "setores_previstos": len(setores_out),
         "setores_executados": n_set_exec,
         "setores_concluidos": sum(1 for s in setores_out if s["status_execucao"] == "CONCLUIDO"),
@@ -2804,6 +3236,7 @@ def calcular_painel_dia_cidade(
         "duracao_janela_media_setor_s": round(dur_janela_setores / n_set_exec, 1) if n_set_exec > 0 else 0.0,
         "tempo_trajeto_total_s": round(tot_trajeto, 1),
         "tempo_trajeto_medio_caminhao_s": round(tot_trajeto / n_cam, 1) if n_cam > 0 else 0.0,
+        "tempo_trajeto_medio_turno_s": round(tot_trajeto / n_turnos_op, 1) if n_turnos_op > 0 else 0.0,
         "tempo_trajeto_diurno_s": round(tot_trajeto_diu, 1),
         "tempo_trajeto_noturno_s": round(tot_trajeto_not, 1),
         "pct_tempo_trajeto_diurno": round(tot_trajeto_diu / tot_jornada * 100.0, 1) if tot_jornada > 0 else 0.0,
@@ -3231,6 +3664,7 @@ def consolidar_painel_mes_cidade(
                 csa = cam_set_agg.setdefault(key_cs, {
                     "setor": sat["setor"],
                     "turno": sat.get("turno", "DIURNO"),
+                    "confirmado_inlog": False,
                     "dias": 0,
                     "tempo_s": 0.0,
                     "mov_s": 0.0,
@@ -3238,6 +3672,8 @@ def consolidar_painel_mes_cidade(
                     "passagens": 0,
                     "km_coletado": 0.0,
                 })
+                if sat.get("confirmado_inlog"):
+                    csa["confirmado_inlog"] = True
                 csa["dias"] += 1
                 csa["tempo_s"] += float(sat.get("tempo_s") or 0.0)
                 csa["mov_s"] += float(sat.get("mov_s") or 0.0)

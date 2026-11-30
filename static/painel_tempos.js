@@ -475,7 +475,7 @@
     function filtrarCaminhoes() {
         var lista = (state.dados && state.dados.caminhoes) || [];
         return lista.filter(function (c) {
-            if (state.turnoFiltro !== 'all' && c.turno !== state.turnoFiltro) return false;
+            if (state.turnoFiltro !== 'all' && c.turno !== 'AMBOS' && c.turno !== state.turnoFiltro) return false;
             if (state.placaFiltro !== 'all' && c.placa !== state.placaFiltro) return false;
             if (state.setorFiltro !== 'all') {
                 var tem = (c.setores_atendidos || []).some(function (sa) { return sa.setor === state.setorFiltro; });
@@ -542,7 +542,9 @@
             '  <div class="pt-kpi-card c-blue">',
             '    <span class="pt-kpi-label">Tempo Total de Trajeto</span>',
             '    <span class="pt-kpi-val" style="color:#2563EB;">' + fmtDur(r.tempo_trajeto_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_trajeto + '%)</small></span>',
-            '    <span class="pt-kpi-sub">Média/caminhão: <b>' + fmtDur(r.tempo_trajeto_medio_caminhao_s) + '</b> · Vel. média: <b>' + r.vel_media_trajeto_kmh + ' km/h</b></span>',
+            ((!isMes && Number(r.turnos_operados || 0) > Number(r.caminhoes_ativos || 0) && r.tempo_trajeto_medio_turno_s)
+                ? ('    <span class="pt-kpi-sub">Média/turno: <b>' + fmtDur(r.tempo_trajeto_medio_turno_s) + '</b> (' + r.turnos_operados + ' saídas) · Vel. média: <b>' + r.vel_media_trajeto_kmh + ' km/h</b></span>')
+                : ('    <span class="pt-kpi-sub">Média/caminhão: <b>' + fmtDur(r.tempo_trajeto_medio_caminhao_s) + '</b> · Vel. média: <b>' + r.vel_media_trajeto_kmh + ' km/h</b></span>')),
             '  </div>',
             '  <div class="pt-kpi-card c-blue">',
             '    <span class="pt-kpi-label">Trajeto Diurno vs Noturno</span>',
@@ -672,7 +674,9 @@
 
             if (exp) {
                 var subRows = (s.caminhoes || []).map(function (c) {
-                    var inlogTag = c.confirmado_inlog ? ' <span class="pt-badge pt-badge-ok" title="Confirmado no Relatório Diário / Tempo Real Inlog">✓ Inlog</span>' : '';
+                    var inlogTag = c.confirmado_inlog
+                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real Inlog">✓ RD Inlog</span>'
+                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na Inlog)">GPS Rota</span>';
                     return '<tr>' +
                         '<td><b>' + esc(c.placa) + '</b>' + inlogTag + '</td>' +
                         '<td><span class="pt-badge ' + (c.eh_principal ? 'pt-badge-pri' : 'pt-badge-apoio') + '">' + esc(c.papel) + '</span></td>' +
@@ -742,7 +746,9 @@
 
         var rowsHtml = caminhoes.map(function (c) {
             var exp = Boolean(state.expandCam[c.placa]);
-            var badgeTur = c.turno === 'NOTURNO' ? '<span class="pt-badge pt-badge-noturno">Noturno</span>' : '<span class="pt-badge pt-badge-diurno">Diurno</span>';
+            var badgeTur = c.turno === 'AMBOS'
+                ? '<span class="pt-badge pt-badge-diurno">Diurno</span> <span class="pt-badge pt-badge-noturno">Noturno</span>'
+                : (c.turno === 'NOTURNO' ? '<span class="pt-badge pt-badge-noturno">Noturno</span>' : '<span class="pt-badge pt-badge-diurno">Diurno</span>');
             var opCentralCam = (c.tempo_operacional_central_s != null)
                 ? c.tempo_operacional_central_s
                 : (Number(c.tempo_setor_s || 0) + Number(c.tempo_trajeto_s || 0));
@@ -763,8 +769,11 @@
 
             if (exp) {
                 var setCards = (c.setores_atendidos || []).map(function (sa) {
+                    var inlogCamTag = sa.confirmado_inlog
+                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real Inlog">✓ RD Inlog</span>'
+                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na Inlog)">GPS Rota</span>';
                     return '<tr>' +
-                        '<td><b>' + esc(sa.setor) + '</b></td>' +
+                        '<td><b>' + esc(sa.setor) + '</b>' + inlogCamTag + '</td>' +
                         '<td>' + (isMes ? (sa.dias + ' dias') : (esc(sa.entrada_hhmm) + ' → ' + esc(sa.saida_hhmm))) + '</td>' +
                         '<td style="color:#059669;"><b>' + fmtDur(sa.tempo_s) + '</b></td>' +
                         '<td>' + fmtDur(sa.mov_s) + ' / ' + fmtDur(sa.parado_s) + '</td>' +
