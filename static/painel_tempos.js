@@ -535,7 +535,7 @@
             '  <div class="pt-kpi-card c-slate">',
             '    <span class="pt-kpi-label">Tempo na Garagem</span>',
             '    <span class="pt-kpi-val">' + fmtDur(r.tempo_garagem_total_s) + ' <small style="font-size:0.78rem;">(' + r.pct_tempo_garagem + '%)</small></span>',
-            '    <span class="pt-kpi-sub">Pré-saída: <b>' + fmtDur(r.garagem_pre_saida_s) + '</b> · Pós-retorno: <b>' + fmtDur(r.garagem_pos_retorno_s) + '</b></span>',
+            '    <span class="pt-kpi-sub">Pré-saída: <b>' + fmtDur(r.garagem_pre_saida_s) + '</b> · Interm.: <b>' + fmtDur(r.garagem_intermediaria_s) + '</b> · Pós-retorno: <b>' + fmtDur(r.garagem_pos_retorno_s) + '</b></span>',
             '  </div>',
             '  <div class="pt-kpi-card c-amber">',
             '    <span class="pt-kpi-label">Tempo no Aterro / Descarga</span>',
@@ -762,7 +762,7 @@
                     '  <div class="pt-subcard">' +
                     '    <div class="pt-subcard-title">🚚 Quebra Completa de Trajetos & Garagem</div>' +
                     '    <div class="pt-stat-list">' +
-                    '      <div class="pt-stat-item"><span>Garagem Pré-Saída / Pós-Retorno</span><b>' + fmtDur(c.garagem_pre_saida_s) + ' / ' + fmtDur(c.garagem_pos_retorno_s) + '</b></div>' +
+                    '      <div class="pt-stat-item"><span>Garagem (Pré / Interm. / Pós)</span><b>' + fmtDur(c.garagem_pre_saida_s) + ' / ' + fmtDur(c.garagem_intermediaria_s) + ' / ' + fmtDur(c.garagem_pos_retorno_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Garagem → 1º Setor</span><b>' + fmtDur(c.trajeto_garagem_setor_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Setor → Aterro (Ida Carregado)</span><b>' + fmtDur(c.trajeto_setor_aterro_s) + '</b></div>' +
                     '      <div class="pt-stat-item"><span>Aterro → Setor (Retorno Vazio)</span><b>' + fmtDur(c.trajeto_aterro_setor_s) + '</b></div>' +

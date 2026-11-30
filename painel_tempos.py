@@ -42,10 +42,11 @@ import indicadores
 import malha_rotas
 from inlog_service import formatar_placa_hifen, janela_operacional_cidade, normalizar_ascii
 
-VERSAO_CACHE_TEMPOS = "v2"
+VERSAO_CACHE_TEMPOS = "v4"
 
 RAIO_FROTA_LOCAL_KM = 65.0
 RAIO_GARAGEM_M = 320.0
+RAIO_GARAGEM_URBANA_M = 120.0
 RAIO_ATERRO_M = 650.0
 RAIO_SETOR_M = 38.0
 VEL_MAX_GARAGEM_KMH = 20.0
@@ -837,11 +838,13 @@ def _descobrir_zonas_cidade(
         return (lon - ref_lon) * m_per_deg_lon, (lat - ref_lat) * m_per_deg_lat
 
     gar_salvas, ate_salvas = _carregar_geofences_salvas(contrato_id)
-    ocorr_garagem: List[Tuple[float, float, str]] = []
+    ocorr_garagem_rd: List[Tuple[float, float, str]] = []
+    ocorr_garagem_offgrid: List[Tuple[float, float, str]] = []
+    ocorr_garagem_urbana: List[Tuple[float, float, str]] = []
     ocorr_aterro_rd: List[Tuple[float, float, str]] = []
     ocorr_aterro_gps: List[Tuple[float, float, str]] = []
 
-    def _ponto_mais_proximo_gps(pts: List[Dict[str, Any]], alvo_dt: datetime, max_diff_s: float = 900.0) -> Optional[Dict[str, Any]]:
+    def _ponto_mais_proximo_gps(pts: List[Dict[str, Any]], alvo_dt: datetime, max_diff_s: float = 180.0) -> Optional[Dict[str, Any]]:
         if not pts:
             return None
         best = min(pts, key=lambda p: abs((p["_dt"] - alvo_dt).total_seconds()))
@@ -849,80 +852,158 @@ def _descobrir_zonas_cidade(
             return best
         return None
 
+    # Coleta candidatos independentemente (aterro RD, garagem RD e extremos urbanos/off-grid)
     for placa, pts in gps_filtrado.items():
         if not pts:
             continue
         rd_p = rd_por_placa.get(placa) or {}
 
-        # 1. Macros de Garagem e Aterro cruzadas com GPS
-        for _, dt_g in rd_p.get("garagem_sinais_dt") or []:
-            pt = _ponto_mais_proximo_gps(pts, dt_g)
-            if pt:
-                x, y = to_xy(pt["_lat"], pt["_lon"])
-                if not _ponto_perto_de_setor(x, y, sector_grid, 45.0):
-                    ocorr_garagem.append((pt["_lat"], pt["_lon"], placa))
-
         for dt_a in rd_p.get("aterro_sinais_dt") or []:
             pt = _ponto_mais_proximo_gps(pts, dt_a)
             if pt and pt["_vel"] <= VEL_MAX_ATERRO_KMH:
-                x, y = to_xy(pt["_lat"], pt["_lon"])
-                if not _ponto_perto_de_setor(x, y, sector_grid, 45.0):
-                    ocorr_aterro_rd.append((pt["_lat"], pt["_lon"], placa))
+                ocorr_aterro_rd.append((pt["_lat"], pt["_lon"], placa))
 
-        # 2. Pontos extremos (início e fim da trilha do caminhão) fora de setores -> candidato a Garagem
+        for _, dt_g in rd_p.get("garagem_sinais_dt") or []:
+            pt = _ponto_mais_proximo_gps(pts, dt_g)
+            if pt and _haversine_m(pt["_lat"], pt["_lon"], ref_lat, ref_lon) <= 30000.0:
+                ocorr_garagem_rd.append((pt["_lat"], pt["_lon"], placa))
+
         for pt_ext in (pts[0], pts[-1]):
             if pt_ext["_vel"] <= 15.0:
+                if _haversine_m(pt_ext["_lat"], pt_ext["_lon"], ref_lat, ref_lon) > 30000.0:
+                    continue
+                ocorr_garagem_urbana.append((pt_ext["_lat"], pt_ext["_lon"], placa))
                 x, y = to_xy(pt_ext["_lat"], pt_ext["_lon"])
                 if not _ponto_perto_de_setor(x, y, sector_grid, 55.0):
-                    ocorr_garagem.append((pt_ext["_lat"], pt_ext["_lon"], placa))
+                    ocorr_garagem_offgrid.append((pt_ext["_lat"], pt_ext["_lon"], placa))
 
-    gar_novas = _clusterizar_pontos(ocorr_garagem, cell_deg=0.0025, min_pts=2, max_clusters=3)
-    garagens = gar_novas if gar_novas else gar_salvas
-    if not garagens and ocorr_garagem:
-        garagens = _clusterizar_pontos(ocorr_garagem, cell_deg=0.0025, min_pts=1, max_clusters=2)
+    ate_rd_raw = _clusterizar_pontos(ocorr_aterro_rd, cell_deg=0.006, min_pts=2, max_clusters=4)
+    if not ate_rd_raw and ocorr_aterro_rd:
+        ate_rd_raw = _clusterizar_pontos(ocorr_aterro_rd, cell_deg=0.006, min_pts=1, max_clusters=4)
+    if ate_rd_raw and ate_rd_raw[0].get("placas", 0) >= 3:
+        ate_rd_raw = [c for c in ate_rd_raw if c.get("placas", 0) >= 2]
 
-    # Mescla garagens descobertas com salvas sem duplicar (<450m)
+    gar_rd_raw = _clusterizar_pontos(ocorr_garagem_rd, cell_deg=0.0025, min_pts=2, max_clusters=4)
+    if not gar_rd_raw and ocorr_garagem_rd:
+        gar_rd_raw = _clusterizar_pontos(ocorr_garagem_rd, cell_deg=0.0025, min_pts=1, max_clusters=4)
+    if gar_rd_raw and gar_rd_raw[0].get("placas", 0) >= 3:
+        gar_rd_raw = [c for c in gar_rd_raw if c.get("placas", 0) >= 2]
+
+    gar_off = _clusterizar_pontos(ocorr_garagem_offgrid, cell_deg=0.0025, min_pts=2, max_clusters=3)
+    gar_urb_raw = _clusterizar_pontos(ocorr_garagem_urbana, cell_deg=0.0025, min_pts=3, max_clusters=3)
+    gar_urb = [c for c in gar_urb_raw if c.get("placas", 0) >= 2]
+
+    # Combina evidências de garagem deduplicando (<450m) e resolve conflito com ate_rd_raw por força de evidência
+    gar_cands: List[Dict[str, Any]] = []
+    for origem_rd, lista in ((True, gar_rd_raw), (False, gar_off), (False, gar_urb)):
+        for cand in lista:
+            hit = next(
+                (e for e in gar_cands if _haversine_m(cand["lat"], cand["lon"], e["lat"], e["lon"]) <= 450.0),
+                None,
+            )
+            if hit is not None:
+                hit["placas"] = max(hit.get("placas", 0), cand.get("placas", 0))
+                hit["ocorrencias"] = hit.get("ocorrencias", 0) + cand.get("ocorrencias", 0)
+                if origem_rd:
+                    hit["from_rd"] = True
+            else:
+                gar_cands.append({
+                    "lat": cand["lat"],
+                    "lon": cand["lon"],
+                    "placas": cand.get("placas", 0),
+                    "ocorrencias": cand.get("ocorrencias", 0),
+                    "from_rd": origem_rd,
+                })
+
+    gar_cands.sort(key=lambda c: (-c.get("placas", 0), -c.get("ocorrencias", 0)))
+
+    garagens: List[Dict[str, Any]] = []
+    for cand in gar_cands:
+        if gar_rd_raw and not cand.get("from_rd") and cand.get("placas", 0) < 2:
+            continue
+        eh_aterro_predominante = False
+        for a in ate_rd_raw:
+            if _haversine_m(cand["lat"], cand["lon"], a["lat"], a["lon"]) <= 1200.0:
+                if (
+                    a.get("placas", 0) > cand.get("placas", 0)
+                    or (
+                        a.get("placas", 0) == cand.get("placas", 0)
+                        and a.get("ocorrencias", 0) >= cand.get("ocorrencias", 0) * 2
+                    )
+                ):
+                    eh_aterro_predominante = True
+                    break
+        if eh_aterro_predominante:
+            continue
+        garagens.append(cand)
+
+    if not garagens and ocorr_garagem_offgrid:
+        off_fb = _clusterizar_pontos(ocorr_garagem_offgrid, cell_deg=0.0025, min_pts=1, max_clusters=2)
+        garagens = [
+            c for c in off_fb
+            if not any(_haversine_m(c["lat"], c["lon"], a["lat"], a["lon"]) <= 1200.0 for a in ate_rd_raw)
+        ]
+
+    # Mescla garagens descobertas com salvas sem duplicar (<450m), respeitando aterros fortes e raio da cidade
     for gs in gar_salvas:
+        if _haversine_m(gs["lat"], gs["lon"], ref_lat, ref_lon) > 30000.0:
+            continue
+        if any(
+            a.get("placas", 0) >= 2 and _haversine_m(gs["lat"], gs["lon"], a["lat"], a["lon"]) <= 1200.0
+            for a in ate_rd_raw
+        ):
+            continue
         if not any(_haversine_m(gs["lat"], gs["lon"], g["lat"], g["lon"]) <= 450.0 for g in garagens):
             garagens.append(gs)
     garagens = garagens[:4]
 
-    # 3. Descobre Aterro também por permanência fora da malha e fora da garagem (6 a 90 min)
-    for placa, pts in gps_filtrado.items():
-        if len(pts) < 6:
-            continue
-        em_excursao = False
-        exc_pts: List[Dict[str, Any]] = []
-        for pt in pts:
-            na_gar = any(_haversine_m(pt["_lat"], pt["_lon"], g["lat"], g["lon"]) <= 1800.0 for g in garagens)
-            x, y = to_xy(pt["_lat"], pt["_lon"])
-            no_set = bool(_ponto_perto_de_setor(x, y, sector_grid, 400.0))
-            if (not na_gar) and (not no_set) and pt["_vel"] <= 35.0:
-                em_excursao = True
-                exc_pts.append(pt)
-            else:
-                if em_excursao and len(exc_pts) >= 4:
-                    dur_s = (exc_pts[-1]["_dt"] - exc_pts[0]["_dt"]).total_seconds()
-                    if 360.0 <= dur_s <= 5400.0:
-                        lat_c = sum(p["_lat"] for p in exc_pts) / len(exc_pts)
-                        lon_c = sum(p["_lon"] for p in exc_pts) / len(exc_pts)
-                        spread = max(_haversine_m(lat_c, lon_c, p["_lat"], p["_lon"]) for p in exc_pts)
-                        if spread <= 750.0:
-                            ocorr_aterro_gps.append((lat_c, lon_c, placa))
-                em_excursao = False
-                exc_pts = []
+    for g in garagens:
+        gx, gy = to_xy(g["lat"], g["lon"])
+        g["raio_m"] = RAIO_GARAGEM_URBANA_M if _ponto_perto_de_setor(gx, gy, sector_grid, 80.0) else RAIO_GARAGEM_M
 
-    ate_rd = _clusterizar_pontos(ocorr_aterro_rd, cell_deg=0.006, min_pts=1, max_clusters=3)
-    ate_gps = _clusterizar_pontos(ocorr_aterro_gps, cell_deg=0.006, min_pts=3 if ate_rd else 2, max_clusters=3)
+    # Finaliza aterros (descarta falsos aterros sobre garagens e só busca excursões GPS se RD oficial não for forte)
+    ate_rd = [
+        a for a in ate_rd_raw
+        if not any(_haversine_m(a["lat"], a["lon"], g["lat"], g["lon"]) <= 1200.0 for g in garagens)
+    ]
+    tem_ate_rd_forte = any(a.get("placas", 0) >= 3 for a in ate_rd) or sum(a.get("ocorrencias", 0) for a in ate_rd) >= 10
 
-    # Se RD oficial já identificou aterros, só aceita extras GPS se forem claramente distintos (>3km de garagem e >=3 caminhões)
+    ate_gps: List[Dict[str, Any]] = []
+    if not tem_ate_rd_forte:
+        for placa, pts in gps_filtrado.items():
+            if len(pts) < 6:
+                continue
+            em_excursao = False
+            exc_pts: List[Dict[str, Any]] = []
+            for pt in pts:
+                na_gar = any(_haversine_m(pt["_lat"], pt["_lon"], g["lat"], g["lon"]) <= 1800.0 for g in garagens)
+                x, y = to_xy(pt["_lat"], pt["_lon"])
+                no_set = bool(_ponto_perto_de_setor(x, y, sector_grid, 400.0))
+                if (not na_gar) and (not no_set) and pt["_vel"] <= 35.0:
+                    em_excursao = True
+                    exc_pts.append(pt)
+                else:
+                    if em_excursao and len(exc_pts) >= 4:
+                        dur_s = (exc_pts[-1]["_dt"] - exc_pts[0]["_dt"]).total_seconds()
+                        if 360.0 <= dur_s <= 5400.0:
+                            lat_c = sum(p["_lat"] for p in exc_pts) / len(exc_pts)
+                            lon_c = sum(p["_lon"] for p in exc_pts) / len(exc_pts)
+                            spread = max(_haversine_m(lat_c, lon_c, p["_lat"], p["_lon"]) for p in exc_pts)
+                            if spread <= 750.0:
+                                ocorr_aterro_gps.append((lat_c, lon_c, placa))
+                    em_excursao = False
+                    exc_pts = []
+
+        ate_gps = _clusterizar_pontos(ocorr_aterro_gps, cell_deg=0.006, min_pts=3 if ate_rd else 2, max_clusters=3)
+
     cands_aterro = list(ate_rd)
-    for cg in ate_gps:
-        if any(_haversine_m(cg["lat"], cg["lon"], g["lat"], g["lon"]) < 2000.0 for g in garagens):
-            continue
-        if ate_rd and cg.get("placas", 0) < 3:
-            continue
-        cands_aterro.append(cg)
+    if not tem_ate_rd_forte:
+        for cg in ate_gps:
+            if any(_haversine_m(cg["lat"], cg["lon"], g["lat"], g["lon"]) < 2000.0 for g in garagens):
+                continue
+            if ate_rd and cg.get("placas", 0) < 3:
+                continue
+            cands_aterro.append(cg)
 
     for cs in ate_salvas:
         cx, cy = to_xy(cs["lat"], cs["lon"])
@@ -1087,7 +1168,10 @@ def _construir_timeline_caminhao(
 
         na_gar = (
             vel_ref <= VEL_MAX_GARAGEM_KMH
-            and any(_haversine_m(lat_mid, lon_mid, g["lat"], g["lon"]) <= RAIO_GARAGEM_M for g in garagens)
+            and any(
+                _haversine_m(lat_mid, lon_mid, g["lat"], g["lon"]) <= float(g.get("raio_m") or RAIO_GARAGEM_M)
+                for g in garagens
+            )
         )
         desc_hit = _in_descarga(dt_mid)
         no_ate = (desc_hit is not None) or (
@@ -1188,16 +1272,35 @@ def _construir_timeline_caminhao(
         blocos_limpos_ate.append(b)
     blocos = _agrupar_blocos(blocos_limpos_ate)
 
-    # Passo 5: Remove cruzamentos breves de passagem por borda de outros setores (<3 min e <=50m coletados)
+    # Passo 5: Remove cruzamentos/trânsito por setores sem coleta efetiva (ex.: avenidas no trajeto até garagem/aterro)
     tempo_por_setor_raw: Dict[str, float] = defaultdict(float)
+    max_bloco_por_setor: Dict[str, float] = defaultdict(float)
+    dist_por_setor: Dict[str, float] = defaultdict(float)
+    mov_por_setor: Dict[str, float] = defaultdict(float)
     for b in blocos:
         if b["kind"] == "SETOR" and b.get("setor"):
-            tempo_por_setor_raw[b["setor"]] += float(b["dur_s"])
+            s_c = b["setor"]
+            dur_b = float(b["dur_s"])
+            tempo_por_setor_raw[s_c] += dur_b
+            if dur_b > max_bloco_por_setor[s_c]:
+                max_bloco_por_setor[s_c] = dur_b
+            dist_por_setor[s_c] += float(b["dist_m"])
+            mov_por_setor[s_c] += float(b["mov_s"])
     m_map = metros_por_setor_placa or {}
-    setores_transito = {
-        s_c for s_c, t_s in tempo_por_setor_raw.items()
-        if t_s < MIN_TEMPO_SETOR_TRANSITO_S and float(m_map.get(s_c, 0.0)) <= 50.0 and s_c not in setores_rd
-    }
+    tem_setor_real = any(
+        (float(m_map.get(s_c, 0.0)) > 50.0 or s_c in setores_rd)
+        for s_c in tempo_por_setor_raw
+    )
+    setores_transito: Set[str] = set()
+    for s_c, t_s in tempo_por_setor_raw.items():
+        if float(m_map.get(s_c, 0.0)) > 50.0 or s_c in setores_rd:
+            continue
+        mov_s = mov_por_setor[s_c]
+        vel_media_kmh = (dist_por_setor[s_c] / mov_s) * 3.6 if mov_s > 0 else 0.0
+        if t_s < MIN_TEMPO_SETOR_TRANSITO_S:
+            setores_transito.add(s_c)
+        elif tem_setor_real and (max_bloco_por_setor[s_c] <= 600.0 or vel_media_kmh >= 15.0):
+            setores_transito.add(s_c)
     if setores_transito:
         blocos = _agrupar_blocos([
             ({**b, "kind": "TRAJETO", "setor": None} if (b["kind"] == "SETOR" and b.get("setor") in setores_transito) else b)
