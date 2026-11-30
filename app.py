@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 
 import correcao_rotas
 import database as db
+import fechamento_coleta
 import indicadores
 import inlog_editor_rotas
 import malha_rotas
@@ -222,17 +223,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
         header {
             background-color: #FFFFFF;
             border-bottom: 2px solid var(--locar-green);
-            padding: 4px 12px;
+            padding: 6px 14px;
             display: flex;
             align-items: center;
             justify-content: space-between;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
-            z-index: 1000;
-            gap: 8px;
-            height: 42px;
-            min-height: 42px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+            z-index: 2200;
+            position: relative;
+            gap: 10px;
+            min-height: 48px;
+            height: auto;
             flex-shrink: 0;
-            overflow-x: hidden;
+            overflow: visible;
             width: 100%;
         }
         .header-brand { display: flex; align-items: center; gap: 8px; flex-shrink: 0; min-width: 0; }
@@ -249,10 +251,125 @@ HTML_PAGE = r"""<!DOCTYPE html>
         .header-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
         .header-title h1 { font-size: 0.88rem; font-weight: 700; color: var(--text-dark); white-space: nowrap; margin: 0; }
         .header-title .tagline { font-size: 0.72rem; color: var(--text-muted); font-weight: 400; white-space: nowrap; }
-        @media (max-width: 1100px) {
+        @media (max-width: 1480px) {
             .header-title .tagline { display: none; }
         }
-        .header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+        .header-actions {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            flex-wrap: wrap;
+            gap: 6px;
+            flex: 0 1 auto;
+            min-width: 0;
+        }
+        header .header-actions > button:not(.mobile-panel-toggle),
+        header .header-actions > a,
+        .hdr-dropdown-trigger {
+            height: 32px;
+            padding: 0 10px;
+            border-radius: 7px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            white-space: nowrap;
+            flex-shrink: 0;
+            line-height: 1;
+            text-decoration: none;
+            cursor: pointer;
+            transition: all 0.15s ease;
+        }
+        .hdr-dropdown {
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+        }
+        .hdr-dropdown-trigger {
+            background: #ECFDF5;
+            color: #065F46;
+            border: 1px solid #6EE7B7;
+        }
+        .hdr-dropdown-trigger:hover,
+        .hdr-dropdown.open .hdr-dropdown-trigger {
+            background: #D1FAE5;
+            border-color: #10B981;
+        }
+        .hdr-dropdown-menu {
+            position: absolute;
+            top: calc(100% + 6px);
+            right: 0;
+            min-width: 265px;
+            max-width: calc(100vw - 24px);
+            background: #FFFFFF;
+            border: 1px solid #CBD5E1;
+            border-radius: 10px;
+            box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+            padding: 6px;
+            display: none;
+            flex-direction: column;
+            gap: 3px;
+            z-index: 2500;
+        }
+        .hdr-dropdown.open .hdr-dropdown-menu {
+            display: flex;
+        }
+        .hdr-menu-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            padding: 8px 10px;
+            border: none;
+            border-radius: 7px;
+            background: transparent;
+            color: var(--text-dark);
+            font-family: inherit;
+            font-size: 0.78rem;
+            font-weight: 600;
+            text-align: left;
+            text-decoration: none;
+            cursor: pointer;
+            transition: background 0.12s ease;
+        }
+        .hdr-menu-item:hover {
+            background: #F1F5F9;
+        }
+        .hdr-menu-featured {
+            background: #F0FDF4;
+            border: 1px solid #BBF7D0;
+            color: #14532D;
+        }
+        .hdr-menu-featured:hover {
+            background: #DCFCE7;
+        }
+        .hdr-menu-ico {
+            font-size: 1rem;
+            line-height: 1;
+            flex: 0 0 auto;
+        }
+        .hdr-menu-text {
+            display: flex;
+            flex-direction: column;
+            gap: 1px;
+        }
+        .hdr-menu-title {
+            font-weight: 700;
+            font-size: 0.78rem;
+            line-height: 1.2;
+        }
+        .hdr-menu-sub {
+            font-size: 0.67rem;
+            color: var(--text-muted);
+            font-weight: 500;
+            line-height: 1.2;
+        }
+        .hdr-menu-divider {
+            height: 1px;
+            background: #E2E8F0;
+            margin: 3px 4px;
+        }
         .badge-status {
             display: inline-flex;
             align-items: center;
@@ -274,16 +391,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         .toolbar {
             background: #FFFFFF;
             border-bottom: 1px solid var(--gray-border);
-            padding: 3px 12px;
+            padding: 4px 14px;
             display: flex;
             flex-wrap: wrap;
             align-items: center;
             justify-content: space-between;
-            gap: 4px 8px;
+            gap: 5px 10px;
             z-index: 999;
-            min-height: 38px;
+            min-height: 40px;
             flex-shrink: 0;
-            overflow-x: hidden;
+            overflow: visible;
             width: 100%;
         }
         .toolbar-left {
@@ -323,7 +440,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             transition: border-color 0.15s;
         }
         .toolbar select, .toolbar input[type="date"], .toolbar input[type="month"], .toolbar input[type="text"] {
-            max-width: 175px;
+            max-width: 215px;
         }
         select:focus, input:focus { border-color: var(--locar-green); }
 
@@ -551,6 +668,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
         /* MODO LINK COMPARTILHADO (RESTRITO A UMA CIDADE E SOMENTE VISUALIZAÇÃO) */
         body.modo-link-compartilhado .toolbar { display: none !important; }
         body.modo-link-compartilhado #inlogStatusBadge { display: none !important; }
+        body.modo-link-compartilhado #navDropdownRelatorios,
+        body.modo-link-compartilhado #btnFechamentoColeta,
         body.modo-link-compartilhado #btnPlanejadoVsExec,
         body.modo-link-compartilhado #btnVisaoGeral,
         body.modo-link-compartilhado #btnPainelIndicadores,
@@ -563,16 +682,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         .btn-painel-tempos {
             background: linear-gradient(135deg, #0F766E, #0D9488);
             color: #FFFFFF;
-            border: none;
-            border-radius: 5px;
-            padding: 2px 9px;
-            font-size: 0.74rem;
+            border: 1px solid #0F766E;
+            border-radius: 7px;
+            padding: 0 10px;
+            font-size: 0.76rem;
             font-weight: 700;
             cursor: pointer;
             display: inline-flex;
             align-items: center;
             gap: 5px;
-            height: 27px;
+            height: 32px;
             transition: all 0.15s;
             white-space: nowrap;
             flex-shrink: 0;
@@ -1071,7 +1190,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- HEADER -->
     <header>
         <div class="header-brand">
-            <img src="/static/logo-locar.png" alt="LOCAR Gestão de Resíduos" style="height:36px; width:auto; object-fit:contain; display:block;" />
+            <img src="/static/logo-locar.png" alt="LOCAR Gestão de Resíduos" style="height:32px; width:auto; object-fit:contain; display:block;" />
             <div class="header-title">
                 <h1>SISTEMA LC <span class="tagline" id="headerTagline">· Mapa de Execução Operacional Inlog & GIS</span></h1>
             </div>
@@ -1084,20 +1203,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="mobile-panel-toggle" id="btnToggleSidebarMobile" title="Abrir painel de filtros">
                 ☰ Filtros
             </button>
-            <button class="btn-outline" id="btnPlanejadoVsExec" title="Comparar Rota Planejada (Inlog) x Rota Executada por cada veículo">
-                🧭 Planejado x Real
+
+            <div class="hdr-dropdown" id="navDropdownRelatorios">
+                <button type="button" class="hdr-dropdown-trigger" id="btnDropdownRelatorios" aria-expanded="false" title="Relatórios gerenciais, Fechamento de Coleta, Indicadores e Visão Geral">
+                    📊 Relatórios <span style="font-size:0.65rem; opacity:0.8;">▾</span>
+                </button>
+                <div class="hdr-dropdown-menu" id="menuRelatorios">
+                    <a href="/fechamento" target="_blank" id="btnFechamentoColeta" class="hdr-menu-item hdr-menu-featured" title="Gerar relatórios de Fechamento Mensal, Parcial e Diretoria (PDF)">
+                        <span class="hdr-menu-ico">📄</span>
+                        <span class="hdr-menu-text">
+                            <span class="hdr-menu-title">Fechamento de Coleta (PDF)</span>
+                            <span class="hdr-menu-sub">Mensal, Parcial 01–15 e Diretoria</span>
+                        </span>
+                    </a>
+                    <div class="hdr-menu-divider"></div>
+                    <button type="button" class="hdr-menu-item" id="btnPainelIndicadores" title="Abrir Painel de Indicadores e exportar Excel completo por cidade">
+                        <span class="hdr-menu-ico">📈</span>
+                        <span class="hdr-menu-text">
+                            <span class="hdr-menu-title">Painel de Indicadores (Excel)</span>
+                            <span class="hdr-menu-sub">Planilha oficial com 36 colunas</span>
+                        </span>
+                    </button>
+                    <button type="button" class="hdr-menu-item" id="btnVisaoGeral" title="Monitoramento consolidado de todas as cidades">
+                        <span class="hdr-menu-ico">🌎</span>
+                        <span class="hdr-menu-text">
+                            <span class="hdr-menu-title">Visão Geral (Cidades)</span>
+                            <span class="hdr-menu-sub">Monitoramento consolidado ao vivo</span>
+                        </span>
+                    </button>
+                    <button type="button" class="hdr-menu-item" id="btnPlanejadoVsExec" title="Comparar Rota Planejada (Inlog) x Rota Executada por cada veículo">
+                        <span class="hdr-menu-ico">🧭</span>
+                        <span class="hdr-menu-text">
+                            <span class="hdr-menu-title">Planejado x Real</span>
+                            <span class="hdr-menu-sub">Comparar rotas Inlog por veículo</span>
+                        </span>
+                    </button>
+                </div>
+            </div>
+
+            <button type="button" class="btn-admin-solicitacoes" id="btnAdminSolicitacoes" title="Central de Análise: Solicitações e PDFs de Correção de Rotas">
+                📋 Central de Análise <span class="sol-badge-count" id="badgeSolicPendentes" style="display:none;">0</span>
             </button>
-            <button class="btn-outline" id="btnVisaoGeral" title="Monitoramento consolidado de todas as cidades">
-                🌎 Cidades
-            </button>
-            <button class="btn-indicadores" id="btnPainelIndicadores" title="Abrir Painel de Indicadores e exportar Excel completo por cidade">
-                📈 Indicadores
-            </button>
-            <button type="button" class="btn-admin-solicitacoes" id="btnAdminSolicitacoes" title="Analisar solicitações e PDFs de Correção de Rotas recebidos das empresas">
-                📋 Solicitações <span class="sol-badge-count" id="badgeSolicPendentes" style="display:none;">0</span>
-            </button>
-            <button class="btn-inlog" id="btnCentralInlog" title="Central de Módulos da API Inlog">
-                📊 Central Inlog
+            <button type="button" class="btn-inlog" id="btnCentralInlog" title="Central de Módulos da API Inlog">
+                📡 Central Inlog
             </button>
             <button type="button" class="btn-painel-tempos" id="btnAbrirPainelTempos" title="Abrir Painel Completo de Tempos (Setores, Caminhões, Trajeto, Garagem e Aterro)">
                 ⏱️ Gestão de Tempos
@@ -1108,7 +1256,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button class="btn-locar" id="btnBaixarCsvLink" style="display:none;" title="Exportar relatório de ruas omitidas em CSV">
                 ⬇ Baixar CSV
             </button>
-            <a class="btn-outline" id="btnSairAdmin" href="/logout" style="text-decoration:none;" title="Encerrar sessão administrativa">
+            <a class="btn-outline" id="btnSairAdmin" href="/logout" title="Encerrar sessão administrativa">
                 🔒 Sair
             </a>
         </div>
@@ -4103,6 +4251,30 @@ HTML_PAGE = r"""<!DOCTYPE html>
             if (c && !c.contains(e.target)) toggleMultiSetorDropdown(true);
         });
 
+        // Dropdown Relatórios no Cabeçalho
+        const navDropRel = document.getElementById('navDropdownRelatorios');
+        const btnDropRel = document.getElementById('btnDropdownRelatorios');
+        if (navDropRel && btnDropRel) {
+            const fecharMenuRel = () => {
+                navDropRel.classList.remove('open');
+                btnDropRel.setAttribute('aria-expanded', 'false');
+            };
+            btnDropRel.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const aberto = navDropRel.classList.toggle('open');
+                btnDropRel.setAttribute('aria-expanded', aberto ? 'true' : 'false');
+            });
+            document.getElementById('menuRelatorios')?.addEventListener('click', (e) => {
+                if (e.target.closest('.hdr-menu-item')) fecharMenuRel();
+            });
+            document.addEventListener('click', (e) => {
+                if (!navDropRel.contains(e.target)) fecharMenuRel();
+            });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') fecharMenuRel();
+            });
+        }
+
         // Modais Central Inlog & Visão Geral & Share
         document.getElementById('btnPlanejadoVsExec').addEventListener('click', () => abrirCentralInlog('comparacao'));
         document.getElementById('btnCentralInlog').addEventListener('click', () => abrirCentralInlog(activeCentralTab));
@@ -4363,15 +4535,25 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             return False, None, False
         return True, (cidade_req or "cabo"), False
 
-    def _render_html_com_lock(self, shared_lock: Dict[str, Any]) -> bytes:
-        script_tag = f"<script>window.__SHARED_LOCK__ = {json.dumps(shared_lock, ensure_ascii=False)};</script>"
+    def _obter_static_ver(self) -> str:
         static_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
         mtimes = []
-        for fn in ("correcao_rotas.js", "correcao_rotas.css", "painel_tempos.js", "painel_tempos.css"):
+        for fn in (
+            "correcao_rotas.js",
+            "correcao_rotas.css",
+            "painel_tempos.js",
+            "painel_tempos.css",
+            "fechamento_coleta.js",
+            "fechamento_coleta.css",
+        ):
             fp = os.path.join(static_dir, fn)
             if os.path.isfile(fp):
                 mtimes.append(int(os.path.getmtime(fp)))
-        ver_static = str(max(mtimes)) if mtimes else "1"
+        return str(max(mtimes)) if mtimes else "1"
+
+    def _render_html_com_lock(self, shared_lock: Dict[str, Any]) -> bytes:
+        script_tag = f"<script>window.__SHARED_LOCK__ = {json.dumps(shared_lock, ensure_ascii=False)};</script>"
+        ver_static = self._obter_static_ver()
         return (
             HTML_PAGE
             .replace("<!-- __SHARED_LOCK_INIT__ -->", script_tag)
@@ -4580,6 +4762,15 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 self._redirect(alvo)
                 return
             self._send_html(self._render_html_com_lock({"active": False}))
+            return
+
+        # 1b. Sistema Integrado de Fechamento de Coleta (Somente Admin)
+        if path == "/fechamento":
+            if (not is_admin) and (viewer_lock is not None or REQUIRE_ADMIN_LOGIN):
+                alvo = "/login?locked=1" if viewer_lock is not None else "/login"
+                self._redirect(alvo)
+                return
+            self._send_html(fechamento_coleta.render_page(self._obter_static_ver()))
             return
 
         # 2. Auditoria Espacial Real (com trava de cidade em link compartilhado)
@@ -4891,6 +5082,49 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(xlsx_bytes)))
             self.end_headers()
             self.wfile.write(xlsx_bytes)
+            return
+
+        # 4. APIs do Módulo Fechamento de Coleta (Somente Admin)
+        if path == "/api/fechamento/cidades":
+            self._send_json({"sucesso": True, "cidades": fechamento_coleta.listar_cidades()})
+            return
+
+        if path == "/api/fechamento/status":
+            job_id = query.get("job_id", [""])[0]
+            st = fechamento_coleta.obter_status_job(job_id)
+            if not st:
+                self._send_json({"sucesso": False, "erro": "Job de fechamento não encontrado ou expirado."}, status=404)
+                return
+            self._send_json({"sucesso": True, **st})
+            return
+
+        if path == "/api/fechamento/dados":
+            job_id = query.get("job_id", [""])[0]
+            gz_bytes = fechamento_coleta.obter_dados_job_gzip(job_id)
+            if not gz_bytes:
+                self._send_json({"sucesso": False, "erro": "Dados de fechamento não encontrados ou ainda em geração."}, status=404)
+                return
+            accept_enc = self.headers.get("Accept-Encoding", "").lower()
+            if "gzip" in accept_enc:
+                body_out = gz_bytes
+                usar_gz = True
+            else:
+                body_out = gzip.decompress(gz_bytes)
+                usar_gz = False
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if usar_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(body_out)))
+            self.end_headers()
+            self.wfile.write(body_out)
+            return
+
+        if path == "/api/fechamento/historico":
+            self._send_json({"sucesso": True, "historico": fechamento_coleta.listar_historico()})
             return
 
         # 5. Status da Conexão Inlog
@@ -5498,6 +5732,40 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                     cidades=cidades_req,
                 )
                 self._send_json({"sucesso": True, **job})
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=400)
+            return
+
+        # 0e. Módulo Fechamento de Coleta (Somente Admin)
+        if path == "/api/fechamento/iniciar":
+            try:
+                job = fechamento_coleta.iniciar_job_fechamento(engine=engine, params=dados)
+                self._send_json({"sucesso": True, **job})
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=400)
+            return
+
+        if path == "/api/fechamento/historico":
+            try:
+                action = str(dados.get("action") or "save_year").strip().lower()
+                if action == "save_month":
+                    res = fechamento_coleta.salvar_historico_mes(
+                        dados.get("municipio"),
+                        dados.get("uf"),
+                        dados.get("ano"),
+                        dados.get("mes"),
+                        dados.get("pct"),
+                    )
+                elif action == "import":
+                    res = fechamento_coleta.importar_historico_completo(dados.get("data"))
+                else:
+                    res = fechamento_coleta.salvar_historico_ano(
+                        dados.get("municipio"),
+                        dados.get("uf"),
+                        dados.get("ano"),
+                        dados.get("months") or {},
+                    )
+                self._send_json({"sucesso": True, **res})
             except Exception as e:
                 self._send_json({"sucesso": False, "erro": str(e)}, status=400)
             return

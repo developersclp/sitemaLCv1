@@ -780,6 +780,15 @@ def init_db():
                 aterros_json TEXT,
                 atualizado_em TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS fechamento_historico_mensal (
+                contrato_key TEXT NOT NULL,
+                ano INTEGER NOT NULL,
+                mes INTEGER NOT NULL,
+                pct REAL NOT NULL,
+                atualizado_em TEXT,
+                PRIMARY KEY (contrato_key, ano, mes)
+            );
         """
 
             cur = conn.cursor()

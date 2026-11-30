@@ -23,22 +23,24 @@
 .btn-correcao-rotas {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     background: linear-gradient(135deg, #038242 0%, #006331 100%);
     color: #FFFFFF;
-    border: 1px solid #A7F3D0;
-    border-radius: 6px;
-    padding: 6px 12px;
-    font-size: 0.78rem;
+    border: 1px solid #047857;
+    border-radius: 7px;
+    padding: 0 11px;
+    height: 32px;
+    font-size: 0.76rem;
     font-weight: 700;
     cursor: pointer;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+    box-shadow: 0 1px 3px rgba(0, 99, 49, 0.22);
     transition: all 0.15s ease;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .btn-correcao-rotas:hover {
     background: linear-gradient(135deg, #049a4e 0%, #03753b 100%);
-    transform: translateY(-1px);
+    transform: translateY(-0.5px);
 }
 .btn-correcao-rotas.ativo {
     background: #FEF3C7;
@@ -50,20 +52,23 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    background: rgba(255, 255, 255, 0.14);
-    color: #FFFFFF;
-    border: 1px solid rgba(255, 255, 255, 0.35);
-    border-radius: 6px;
-    padding: 6px 11px;
-    font-size: 0.78rem;
-    font-weight: 600;
+    background: #FFFBEB;
+    color: #92400E;
+    border: 1px solid #F59E0B;
+    border-radius: 7px;
+    padding: 0 10px;
+    height: 32px;
+    font-size: 0.76rem;
+    font-weight: 700;
     cursor: pointer;
     transition: all 0.15s ease;
     position: relative;
     white-space: nowrap;
+    flex-shrink: 0;
 }
 .btn-admin-solicitacoes:hover {
-    background: rgba(255, 255, 255, 0.24);
+    background: #FEF3C7;
+    border-color: #D97706;
 }
 .sol-badge-count {
     background: #EF4444;
