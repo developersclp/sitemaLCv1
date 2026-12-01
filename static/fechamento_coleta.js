@@ -2497,8 +2497,9 @@ const Templates = (() => {
 // =====================================================================
 (() => {
   const state = window.APP_STATE;
-  let sourceMode = 'sistema'; // 'sistema' | 'arquivos'
+  let sourceMode = 'sistema'; // 'sistema' | 'arquivos' | 'historico'
   let tipo = 'fechamento';    // 'fechamento' | 'parcial' | 'diretoria'
+  let histExtracting = false;
 
   function $(sel) { return document.querySelector(sel); }
   function $all(sel) { return [...document.querySelectorAll(sel)]; }
@@ -2510,28 +2511,41 @@ const Templates = (() => {
   if ($('#sys-mes-dir')) $('#sys-mes-dir').value = defaultMes;
 
   function activeCityInfo() {
+    if (sourceMode === 'historico') {
+      return historicoCityInfo();
+    }
     if (sourceMode === 'sistema') {
       const cid = $('#sys-cidade')?.value || '';
       const found = state.cidades.find(c => c.id === cid);
-      if (found) return { municipio: found.nome, uf: found.uf };
+      if (found) return { id: found.id, municipio: found.nome, uf: found.uf };
     }
     return {
+      id: '',
       municipio: ($('#f-municipio')?.value || '').trim(),
       uf: ($('#f-uf')?.value || '').trim().toUpperCase(),
     };
   }
 
+  function historicoCityInfo() {
+    const cid = $('#hist-cidade')?.value || $('#sys-cidade')?.value || '';
+    const found = state.cidades.find(c => c.id === cid) || state.cidades[0];
+    if (found) return { id: found.id, municipio: found.nome, uf: found.uf };
+    return { id: '', municipio: '', uf: '' };
+  }
+
   function updateVisibility() {
+    const isHist = sourceMode === 'historico';
     const isSys = sourceMode === 'sistema';
     const isDir = tipo === 'diretoria';
     const isParcial = tipo === 'parcial';
 
+    $('#config-panel').style.display = isHist ? 'none' : '';
     $('#sys-config-fields').style.display = isSys ? '' : 'none';
     $('#sistema-panel').style.display = isSys ? '' : 'none';
 
-    $('#municipio-uf-row').style.display = (!isSys && !isDir) ? '' : 'none';
-    $('#upload-panel').style.display = (!isSys && !isDir) ? '' : 'none';
-    $('#diretoria-panel').style.display = (!isSys && isDir) ? '' : 'none';
+    $('#municipio-uf-row').style.display = (!isHist && !isSys && !isDir) ? '' : 'none';
+    $('#upload-panel').style.display = (!isHist && !isSys && !isDir) ? '' : 'none';
+    $('#diretoria-panel').style.display = (!isHist && !isSys && isDir) ? '' : 'none';
     $('#wrap-mesanterior').style.display = (tipo === 'fechamento') ? '' : 'none';
 
     if (isSys) {
@@ -2544,8 +2558,15 @@ const Templates = (() => {
       $('#sys-planilha-wrap').style.display = isDir ? 'none' : '';
     }
 
-    $('#historico-panel').style.display = (tipo === 'fechamento') ? '' : 'none';
-    loadHistoricoIntoForm();
+    $('#historico-panel').style.display = isHist ? '' : 'none';
+    const repWrap = $('#report-wrap');
+    if (repWrap) {
+      if (isHist) repWrap.style.display = 'none';
+      else repWrap.style.display = '';
+    }
+    if (isHist) {
+      loadHistoricoIntoForm();
+    }
   }
 
   $all('#source-mode-tabs .source-tab').forEach(btn => {
@@ -2574,12 +2595,13 @@ const Templates = (() => {
       const data = await resp.json();
       state.cidades = data.cidades || [];
       const sel = $('#sys-cidade');
+      const histSel = $('#hist-cidade');
       const grid = $('#sys-diretoria-cidades-grid');
-      if (sel) {
-        sel.innerHTML = state.cidades
-          .map(c => `<option value="${c.id}">${c.nome} (${c.uf})</option>`)
-          .join('');
-      }
+      const optionsHtml = state.cidades
+        .map(c => `<option value="${c.id}">${c.nome} (${c.uf})</option>`)
+        .join('');
+      if (sel) sel.innerHTML = optionsHtml;
+      if (histSel) histSel.innerHTML = optionsHtml;
       if (grid) {
         grid.innerHTML = state.cidades
           .map(c => `<label class="sys-city-chk"><input type="checkbox" value="${c.id}" checked /><span>${c.nome}/${c.uf}</span></label>`)
@@ -2595,7 +2617,17 @@ const Templates = (() => {
   $('#sys-dir-none')?.addEventListener('click', () => {
     $all('#sys-diretoria-cidades-grid input[type="checkbox"]').forEach(c => { c.checked = false; });
   });
-  $('#sys-cidade')?.addEventListener('change', loadHistoricoIntoForm);
+  $('#sys-cidade')?.addEventListener('change', () => {
+    const histSel = $('#hist-cidade');
+    if (histSel && $('#sys-cidade')?.value) {
+      histSel.value = $('#sys-cidade').value;
+    }
+    loadHistoricoIntoForm();
+  });
+  $('#hist-cidade')?.addEventListener('change', () => {
+    $('#historico-hint').textContent = '';
+    loadHistoricoIntoForm();
+  });
 
   // ---- drop zones ----
   function wireDrop(key, inputId, dropId, onAfter) {
@@ -2624,54 +2656,273 @@ const Templates = (() => {
   wireDrop('mesAnterior', 'file-mesanterior', 'drop-mesanterior', updateGenerateEnabled);
   wireDrop('planilhaSys', 'file-planilha-sys', 'drop-planilha-sys');
 
-  // ---- histórico mensal ----
+  // ---- histórico mensal (aba dedicada + gráfico ao vivo + extração Inlog) ----
   (function buildHistoricoMonthInputs() {
     const grid = document.getElementById('historico-months-grid');
     if (!grid) return;
+    grid.innerHTML = '';
     Header.MESES.forEach((nome, i) => {
       const mes = i + 1;
-      const field = document.createElement('div');
-      field.className = 'field';
-      field.innerHTML = `<label>${nome.slice(0, 3)}</label><input type="number" step="0.1" min="0" max="100" placeholder="—" data-mes="${mes}">`;
-      grid.appendChild(field);
+      const card = document.createElement('div');
+      card.className = 'hist-month-card';
+      card.dataset.mesCard = String(mes);
+      card.innerHTML = `
+        <div class="hist-month-top">
+          <label>${nome.slice(0, 3)}</label>
+          <button type="button" class="hist-month-extract-btn" data-mes="${mes}" title="Extrair ${nome} direto da Inlog / Sistema LC">↻</button>
+        </div>
+        <input type="number" step="0.01" min="0" max="100" placeholder="—" data-mes="${mes}">
+        <div class="hist-month-status" data-mes-status="${mes}">sem dado</div>
+      `;
+      grid.appendChild(card);
+
+      const inp = card.querySelector('input[data-mes]');
+      inp.addEventListener('input', () => {
+        const hasVal = inp.value.trim() !== '';
+        card.classList.toggle('has-value', hasVal);
+        const stEl = card.querySelector('.hist-month-status');
+        if (stEl) stEl.textContent = hasVal ? 'editado (não salvo)' : 'sem dado';
+        renderHistoricoChartPreview();
+      });
+
+      const btnEx = card.querySelector('.hist-month-extract-btn');
+      btnEx.addEventListener('click', () => {
+        if (histExtracting) return;
+        extrairHistoricoMeses([mes], true);
+      });
     });
   })();
   const historicoAnoInput = document.getElementById('f-historico-ano');
   if (historicoAnoInput) historicoAnoInput.value = new Date().getFullYear();
 
+  function renderHistoricoChartPreview() {
+    const { municipio, uf } = historicoCityInfo();
+    const ano = parseInt($('#f-historico-ano')?.value, 10) || new Date().getFullYear();
+    const previewEl = $('#hist-chart-preview');
+    if (!previewEl) return;
+
+    const monthsData = Array(12).fill(null);
+    $all('#historico-months-grid input[data-mes]').forEach(inp => {
+      const m = parseInt(inp.dataset.mes, 10);
+      const raw = inp.value.trim().replace(',', '.');
+      if (raw !== '' && !isNaN(Number(raw))) {
+        monthsData[m - 1] = Math.max(0, Math.min(100, Number(raw)));
+      }
+    });
+
+    const today = new Date();
+    const currentIdx = (ano === today.getFullYear()) ? today.getMonth() : -1;
+    const chart = Charts.monthlyBarsSvg(monthsData, currentIdx);
+    previewEl.innerHTML = chart.svg;
+
+    const titleEl = $('#hist-chart-title');
+    if (titleEl) {
+      titleEl.textContent = municipio
+        ? `Taxa geral de coleta por mês — ${ano} · ${municipio}/${uf}`
+        : `Taxa geral de coleta por mês — ${ano}`;
+    }
+
+    const summaryEl = $('#hist-chart-summary');
+    if (summaryEl) {
+      const vals = monthsData.filter(v => v !== null);
+      if (vals.length) {
+        const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+        summaryEl.textContent = `${vals.length}/12 meses · Média: ${avg.toFixed(1).replace('.', ',')}%`;
+      } else {
+        summaryEl.textContent = '0/12 meses registrados';
+      }
+    }
+  }
+
+  function updateHistMonthButtonsAvailability() {
+    const ano = parseInt($('#f-historico-ano')?.value, 10) || new Date().getFullYear();
+    const today = new Date();
+    const maxMes = (ano < today.getFullYear()) ? 12 : (ano === today.getFullYear() ? today.getMonth() + 1 : 0);
+    $all('#historico-months-grid .hist-month-extract-btn').forEach(btn => {
+      const m = parseInt(btn.dataset.mes, 10);
+      btn.disabled = histExtracting || (m > maxMes);
+    });
+    const btnFalt = $('#btn-hist-extrair-faltantes');
+    const btnTodos = $('#btn-hist-reextrair-todos');
+    if (btnFalt) btnFalt.disabled = histExtracting || (ano > today.getFullYear());
+    if (btnTodos) btnTodos.disabled = histExtracting || (ano > today.getFullYear());
+  }
+
   function loadHistoricoIntoForm() {
-    const { municipio, uf } = activeCityInfo();
+    const { municipio, uf } = historicoCityInfo();
     const ano = parseInt($('#f-historico-ano')?.value, 10);
-    if (!municipio || !uf || !ano) return;
+    if (!municipio || !uf || !ano) {
+      renderHistoricoChartPreview();
+      return;
+    }
     const dados = Historico.getYear(municipio, uf, ano);
     $all('#historico-months-grid input[data-mes]').forEach(inp => {
-      const v = dados[inp.dataset.mes];
-      inp.value = (v !== undefined && v !== null) ? v : '';
+      const mes = inp.dataset.mes;
+      const v = dados[mes];
+      const hasVal = (v !== undefined && v !== null && v !== '');
+      inp.value = hasVal ? v : '';
+      const card = inp.closest('.hist-month-card');
+      if (card) {
+        card.classList.toggle('has-value', hasVal);
+        const stEl = card.querySelector('.hist-month-status');
+        if (stEl) stEl.textContent = hasVal ? 'salvo ✓' : 'sem dado';
+      }
     });
+    updateHistMonthButtonsAvailability();
+    renderHistoricoChartPreview();
   }
 
   async function saveHistoricoFromForm() {
-    const { municipio, uf } = activeCityInfo();
+    const { municipio, uf } = historicoCityInfo();
     const ano = parseInt($('#f-historico-ano').value, 10);
     if (!municipio || !uf || !ano) {
-      $('#historico-hint').textContent = 'selecione/preencha município, UF e ano antes de salvar';
+      $('#historico-hint').textContent = 'selecione cidade e ano antes de salvar';
       return;
     }
     const dados = {};
     $all('#historico-months-grid input[data-mes]').forEach(inp => {
       const v = inp.value.trim().replace(',', '.');
-      if (v !== '') dados[inp.dataset.mes] = parseFloat(v);
+      if (v !== '' && !isNaN(Number(v))) dados[inp.dataset.mes] = parseFloat(v);
     });
     try {
       await Historico.setYear(municipio, uf, ano, dados);
-      $('#historico-hint').textContent = `histórico de ${ano} salvo no servidor para ${municipio}/${uf}`;
+      loadHistoricoIntoForm();
+      $('#historico-hint').textContent = `✓ histórico de ${ano} salvo no servidor para ${municipio}/${uf}`;
     } catch (err) {
       $('#historico-hint').textContent = 'erro ao salvar: ' + err.message;
     }
   }
 
-  $('#f-municipio')?.addEventListener('input', loadHistoricoIntoForm);
-  $('#f-uf')?.addEventListener('input', loadHistoricoIntoForm);
+  async function extrairHistoricoMeses(mesesArr, sobrescrever) {
+    if (histExtracting) return;
+    const { id, municipio, uf } = historicoCityInfo();
+    const ano = parseInt($('#f-historico-ano')?.value, 10);
+    const operacao = $('#hist-operacao')?.value || 'COLETA';
+    if (!id || !ano) {
+      $('#historico-hint').textContent = 'selecione uma cidade e um ano válidos';
+      return;
+    }
+
+    histExtracting = true;
+    updateHistMonthButtonsAvailability();
+
+    const progBox = $('#hist-progress-box');
+    const progBar = $('#hist-progress-bar');
+    const progMsg = $('#hist-progress-msg');
+    const progPct = $('#hist-progress-pct');
+    const logEl = $('#log-historico');
+
+    if (progBox) progBox.style.display = '';
+    if (progBar) progBar.style.width = '4%';
+    if (progPct) progPct.textContent = '4%';
+    if (progMsg) progMsg.textContent = `Iniciando extração para ${municipio}/${uf} (${ano})...`;
+    if (logEl) {
+      logEl.innerHTML = '';
+      logEl.classList.add('show');
+    }
+    $('#historico-hint').textContent = 'extraindo dados da Inlog / Sistema LC...';
+
+    const renderedRes = new Set();
+    try {
+      const resp = await fetch('/api/fechamento/historico/extrair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cidade: id,
+          ano,
+          meses: mesesArr && mesesArr.length ? mesesArr : null,
+          operacao,
+          sobrescrever: !!sobrescrever,
+        }),
+      });
+      const startJson = await resp.json();
+      if (!resp.ok || !startJson.sucesso) {
+        throw new Error(startJson.erro || 'Não foi possível iniciar a extração.');
+      }
+
+      const jobId = startJson.job_id;
+      while (true) {
+        await new Promise(r => setTimeout(r, 700));
+        const stResp = await fetch(`/api/fechamento/status?job_id=${encodeURIComponent(jobId)}`);
+        const stData = await stResp.json();
+        if (!stResp.ok || !stData.sucesso) {
+          throw new Error(stData.erro || 'Falha ao consultar progresso da extração.');
+        }
+
+        const p = Math.max(4, Math.min(100, stData.progresso || 0));
+        if (progBar) progBar.style.width = `${p}%`;
+        if (progPct) progPct.textContent = `${p}%`;
+        if (progMsg) progMsg.textContent = stData.mensagem || 'Extraindo...';
+
+        // Atualiza mês a mês em tempo real conforme os resultados chegam
+        const lista = Array.isArray(stData.resultados) ? stData.resultados : [];
+        let mudou = false;
+        for (const item of lista) {
+          const rk = `${item.mes}:${item.status}`;
+          if (renderedRes.has(rk)) continue;
+          renderedRes.add(rk);
+
+          if (logEl) {
+            const line = document.createElement('div');
+            line.className = 'log-line ' + (item.status === 'erro' ? 'err' : 'done');
+            line.innerHTML = `<span class="dot"></span><span>${item.mensagem}</span>`;
+            logEl.appendChild(line);
+            logEl.scrollTop = logEl.scrollHeight;
+          }
+
+          if ((item.status === 'salvo' || item.status === 'ja_salvo') && item.pct !== null && item.pct !== undefined) {
+            const inp = $(`#historico-months-grid input[data-mes="${item.mes}"]`);
+            if (inp) {
+              inp.value = item.pct;
+              const card = inp.closest('.hist-month-card');
+              if (card) {
+                card.classList.add('has-value');
+                const stEl = card.querySelector('.hist-month-status');
+                if (stEl) stEl.textContent = 'salvo ✓';
+              }
+              mudou = true;
+            }
+          }
+        }
+        if (mudou) renderHistoricoChartPreview();
+
+        if (stData.status === 'CONCLUIDO') {
+          await Historico.syncFromServer();
+          loadHistoricoIntoForm();
+          $('#historico-hint').textContent = `✓ ${stData.mensagem}`;
+          break;
+        }
+        if (stData.status === 'ERRO') {
+          throw new Error(stData.erro || stData.mensagem);
+        }
+      }
+    } catch (err) {
+      $('#historico-hint').textContent = 'erro na extração: ' + (err.message || String(err));
+      if (logEl) {
+        const line = document.createElement('div');
+        line.className = 'log-line err';
+        line.innerHTML = `<span class="dot"></span><span>${err.message || String(err)}</span>`;
+        logEl.appendChild(line);
+      }
+    } finally {
+      histExtracting = false;
+      updateHistMonthButtonsAvailability();
+    }
+  }
+
+  $('#btn-hist-extrair-faltantes')?.addEventListener('click', () => {
+    extrairHistoricoMeses(null, false);
+  });
+  $('#btn-hist-reextrair-todos')?.addEventListener('click', () => {
+    const ano = parseInt($('#f-historico-ano')?.value, 10) || new Date().getFullYear();
+    const today = new Date();
+    const maxMes = (ano < today.getFullYear()) ? 12 : (ano === today.getFullYear() ? today.getMonth() + 1 : 0);
+    if (maxMes <= 0) return;
+    const todos = [];
+    for (let m = 1; m <= maxMes; m++) todos.push(m);
+    extrairHistoricoMeses(todos, true);
+  });
+
   historicoAnoInput?.addEventListener('input', loadHistoricoIntoForm);
   $('#btn-historico-salvar')?.addEventListener('click', saveHistoricoFromForm);
 
@@ -2943,7 +3194,13 @@ const Templates = (() => {
     let historicoAno = null;
     const hasComparativoAnual = tipo === 'fechamento';
     if (hasComparativoAnual) {
-      await Historico.setMonth(municipio, uf, header.ano, header.mes, geral.overall);
+      await Historico.syncFromServer();
+      if (typeof geral.overall === 'number' && !isNaN(geral.overall) && geral.overall > 0) {
+        await Historico.setMonth(municipio, uf, header.ano, header.mes, geral.overall);
+      }
+      if (hasMesAnterior && prevGeral && prevHeader && typeof prevGeral.overall === 'number' && !isNaN(prevGeral.overall) && prevGeral.overall > 0) {
+        await Historico.setMonth(municipio, uf, prevHeader.ano, prevHeader.mes, prevGeral.overall);
+      }
       historicoAno = Historico.getYearArray(municipio, uf, header.ano);
       loadHistoricoIntoForm();
     }
@@ -3009,6 +3266,13 @@ const Templates = (() => {
     step = logStep('Montando páginas do relatório consolidado…', logSel);
     const refCity = cities.find(c => c.g.hasDaily) || cities[0];
     const header = Header.build('fechamento', refCity.g.periodRange ? null : refCity.g.dates, '', '', refCity.g.periodRange || refCity.g.fallbackPeriod);
+    // Salva automaticamente o percentual fechado de cada cidade no histórico mensal
+    for (const c of cities) {
+      if (c.nome && c.uf && c.g && typeof c.g.overall === 'number' && !isNaN(c.g.overall) && c.g.overall > 0) {
+        await Historico.setMonth(c.nome, c.uf, header.ano, header.mes, c.g.overall);
+      }
+    }
+    loadHistoricoIntoForm();
     const logoSrc = await resolveLogoSrc();
     const pageNums = { total: 4, main: 1, detalhes: 2, qualidade: 3, planoAcao: 4 };
     const ctx = { header, logoSrc, cities, agg, pageNums };

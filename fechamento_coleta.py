@@ -747,7 +747,7 @@ def iniciar_job_fechamento(engine: Any, params: Dict[str, Any]) -> Dict[str, Any
                 mes_ant_raw = None
                 if incluir_mes_ant:
                     ant_str = _mes_anterior_str(ano, mes)
-                    _, _, ant_ini, ant_fim = _resolver_intervalo_mes(ant_str)
+                    ant_ano, ant_mes, ant_ini, ant_fim = _resolver_intervalo_mes(ant_str)
                     _atualizar_job(job_id, progresso=70, mensagem=f"Processando mês anterior ({ant_str})...")
                     res_ant = construir_raw_cidade(
                         engine=engine,
@@ -758,6 +758,20 @@ def iniciar_job_fechamento(engine: Any, params: Dict[str, Any]) -> Dict[str, Any
                         incluir_geometria=False,
                     )
                     mes_ant_raw = res_ant.get("geral")
+                    if mes_ant_raw and res_ant.get("dias_auditados", 0) > 0:
+                        try:
+                            pct_ant = round(float(mes_ant_raw.get("HEATMAP_OVERALL") or 0.0) * 100.0, 2)
+                            salvar_historico_mes(info_cid["nome"], info_cid["uf"], ant_ano, ant_mes, pct_ant)
+                        except Exception as e_hist_ant:
+                            print(f"[FECHAMENTO] Aviso ao salvar histórico mês anterior ({cid} {ant_str}): {e_hist_ant}")
+
+                # Salva automaticamente o percentual fechado do mês no histórico anual
+                if tipo == "fechamento" and res_cidade.get("dias_auditados", 0) > 0:
+                    try:
+                        pct_atual = round(float(res_cidade["geral"].get("HEATMAP_OVERALL") or 0.0) * 100.0, 2)
+                        salvar_historico_mes(info_cid["nome"], info_cid["uf"], ano, mes, pct_atual)
+                    except Exception as e_hist:
+                        print(f"[FECHAMENTO] Aviso ao salvar histórico ({cid} {ano}-{mes:02d}): {e_hist}")
 
                 payload = {
                     "sucesso": True,
@@ -799,6 +813,12 @@ def iniciar_job_fechamento(engine: Any, params: Dict[str, Any]) -> Dict[str, Any
                         incluir_geometria=False,
                     )
                     if res_c.get("geral"):
+                        if res_c.get("dias_auditados", 0) > 0:
+                            try:
+                                pct_c = round(float(res_c["geral"].get("HEATMAP_OVERALL") or 0.0) * 100.0, 2)
+                                salvar_historico_mes(info_cid["nome"], info_cid["uf"], ano, mes, pct_c)
+                            except Exception as e_hc:
+                                print(f"[FECHAMENTO] Aviso ao salvar histórico diretoria ({cid}): {e_hc}")
                         cidades_out.append({
                             "contrato_id": cid,
                             "nome": info_cid["nome"],
@@ -840,12 +860,215 @@ def iniciar_job_fechamento(engine: Any, params: Dict[str, Any]) -> Dict[str, Any
     return {"job_id": job_id, "status": "PROCESSANDO"}
 
 
+_MESES_ABREV = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"]
+
+
+def iniciar_job_extracao_historico(engine: Any, params: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Dispara job assíncrono para extrair a taxa geral de coleta de um ou mais meses
+    anteriores de uma cidade/ano diretamente da base Sistema LC / Inlog e salvar
+    automaticamente em fechamento_historico_mensal.
+    """
+    _limpar_jobs_expirados()
+    cid = str(params.get("cidade") or "cabo").lower().strip()
+    info_cid = _CIDADES_MAP.get(cid)
+    if not info_cid:
+        raise ValueError(f"Cidade desconhecida: {cid}")
+
+    try:
+        ano = int(params.get("ano") or datetime.now().year)
+    except Exception:
+        raise ValueError("Ano inválido.")
+    if not (2000 <= ano <= 2100):
+        raise ValueError("Ano inválido.")
+
+    operacao = str(params.get("operacao") or "COLETA").upper().strip()
+    sobrescrever = bool(params.get("sobrescrever", False))
+
+    hoje = date.today()
+    if ano > hoje.year:
+        raise ValueError("Não é possível extrair dados de um ano futuro.")
+    max_mes_permitido = hoje.month if ano == hoje.year else 12
+
+    raw_meses = params.get("meses")
+    if isinstance(raw_meses, list) and raw_meses:
+        meses_alvo: List[int] = []
+        for m in raw_meses:
+            try:
+                mi = int(m)
+            except Exception:
+                continue
+            if 1 <= mi <= max_mes_permitido and mi not in meses_alvo:
+                meses_alvo.append(mi)
+        meses_alvo.sort()
+    else:
+        # Padrão: todos os meses anteriores ao mês atual no ano corrente, ou 1..12 em anos passados
+        ultimo_anterior = (hoje.month - 1) if ano == hoje.year else 12
+        meses_alvo = list(range(1, max(0, ultimo_anterior) + 1))
+
+    if not meses_alvo:
+        raise ValueError("Nenhum mês anterior elegível encontrado para este ano.")
+
+    # Carrega o histórico atual para pular meses já salvos quando sobrescrever=False
+    hist_atual = listar_historico()
+    ckey = _city_key(info_cid["nome"], info_cid["uf"])
+    salvos_ano = hist_atual.get(ckey, {}).get(str(ano), {})
+
+    job_id = secrets.token_hex(8)
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "status": "PROCESSANDO",
+            "progresso": 2,
+            "mensagem": f"Preparando extração de {len(meses_alvo)} mês(es) para {info_cid['nome']} ({ano})...",
+            "erro": None,
+            "criado_ts": time.time(),
+            "payload_gzip": None,
+            "tipo": "extracao_historico",
+            "resultados": [],
+        }
+
+    def _worker():
+        resultados: List[Dict[str, Any]] = []
+        total_m = len(meses_alvo)
+        try:
+            for idx, mes_i in enumerate(meses_alvo):
+                rotulo = f"{_MESES_ABREV[mes_i - 1]}/{ano}"
+                base_pct = int((idx / max(1, total_m)) * 94) + 2
+                span_pct = max(1, int(94 / max(1, total_m)))
+
+                if (not sobrescrever) and (str(mes_i) in salvos_ano):
+                    pct_ex = salvos_ano[str(mes_i)]
+                    resultados.append({
+                        "mes": mes_i,
+                        "rotulo": rotulo,
+                        "pct": pct_ex,
+                        "status": "ja_salvo",
+                        "mensagem": f"{rotulo}: já salvo ({pct_ex:.2f}%)",
+                    })
+                    _atualizar_job(
+                        job_id,
+                        progresso=min(98, base_pct + span_pct),
+                        mensagem=f"{rotulo} já registrado ({pct_ex:.2f}%) — pulando...",
+                        resultados=list(resultados),
+                    )
+                    continue
+
+                _, _, ini_iso, fim_iso = _resolver_intervalo_mes(f"{ano:04d}-{mes_i:02d}")
+                _atualizar_job(
+                    job_id,
+                    progresso=base_pct,
+                    mensagem=f"[{idx + 1}/{total_m}] Extraindo {info_cid['nome']} — {rotulo}...",
+                    resultados=list(resultados),
+                )
+
+                def _cb_mes(done: int, tot: int, msg: str, _base=base_pct, _span=span_pct, _rot=rotulo, _idx=idx):
+                    sub_p = _base + int((done / max(1, tot)) * _span)
+                    _atualizar_job(
+                        job_id,
+                        progresso=min(98, max(2, sub_p)),
+                        mensagem=f"[{_idx + 1}/{total_m}] {_rot}: {msg}",
+                    )
+
+                try:
+                    res_m = construir_raw_cidade(
+                        engine=engine,
+                        contrato_id=cid,
+                        inicio_iso=ini_iso,
+                        fim_iso=fim_iso,
+                        operacao=operacao,
+                        incluir_geometria=False,
+                        progress_cb=_cb_mes,
+                    )
+                    geral_m = res_m.get("geral")
+                    dias_aud = int(res_m.get("dias_auditados") or 0)
+                    dias_op = int(res_m.get("dias_operacionais") or 0)
+                    daily_pcts = ((geral_m or {}).get("HEATMAP_HISTORY") or {}).get("pcts") or []
+
+                    if geral_m and dias_aud > 0 and len(daily_pcts) > 0:
+                        pct_val = round(float(geral_m.get("HEATMAP_OVERALL") or 0.0) * 100.0, 2)
+                        # Evita gravar 0.0% falso quando não houve nenhuma passagem real na Inlog naquele mês
+                        if pct_val <= 0.0 and not any(v > 0 for v in daily_pcts):
+                            resultados.append({
+                                "mes": mes_i,
+                                "rotulo": rotulo,
+                                "pct": None,
+                                "dias_auditados": dias_aud,
+                                "dias_operacionais": dias_op,
+                                "status": "sem_dado",
+                                "mensagem": f"{rotulo}: sem coleta registrada na Inlog (0%)",
+                            })
+                        else:
+                            salvar_historico_mes(info_cid["nome"], info_cid["uf"], ano, mes_i, pct_val)
+                            resultados.append({
+                                "mes": mes_i,
+                                "rotulo": rotulo,
+                                "pct": pct_val,
+                                "dias_auditados": dias_aud,
+                                "dias_operacionais": dias_op,
+                                "status": "salvo",
+                                "mensagem": f"{rotulo}: {pct_val:.2f}% ({dias_aud}/{dias_op} dias) — salvo",
+                            })
+                    else:
+                        resultados.append({
+                            "mes": mes_i,
+                            "rotulo": rotulo,
+                            "pct": None,
+                            "dias_auditados": dias_aud,
+                            "dias_operacionais": dias_op,
+                            "status": "sem_dado",
+                            "mensagem": f"{rotulo}: sem dados disponíveis na Inlog",
+                        })
+                except Exception as e_mes:
+                    resultados.append({
+                        "mes": mes_i,
+                        "rotulo": rotulo,
+                        "pct": None,
+                        "status": "erro",
+                        "mensagem": f"{rotulo}: erro ({e_mes})",
+                    })
+
+                _atualizar_job(
+                    job_id,
+                    progresso=min(98, base_pct + span_pct),
+                    resultados=list(resultados),
+                )
+
+            salvos_n = sum(1 for r in resultados if r["status"] == "salvo")
+            _atualizar_job(
+                job_id,
+                status="CONCLUIDO",
+                progresso=100,
+                mensagem=f"Extração concluída: {salvos_n} mês(es) extraído(s) e salvo(s) no servidor.",
+                resultados=list(resultados),
+            )
+        except Exception as e:
+            _atualizar_job(
+                job_id,
+                status="ERRO",
+                progresso=100,
+                mensagem=f"Erro ao extrair histórico: {e}",
+                erro=str(e),
+                resultados=list(resultados),
+            )
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {
+        "job_id": job_id,
+        "status": "PROCESSANDO",
+        "meses": meses_alvo,
+        "municipio": info_cid["nome"],
+        "uf": info_cid["uf"],
+        "ano": ano,
+    }
+
+
 def obter_status_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _JOBS_LOCK:
         job = _JOBS.get(str(job_id or "").strip())
         if not job:
             return None
-        return {
+        out = {
             "job_id": job["job_id"],
             "status": job["status"],
             "progresso": job["progresso"],
@@ -853,6 +1076,9 @@ def obter_status_job(job_id: str) -> Optional[Dict[str, Any]]:
             "erro": job["erro"],
             "tipo": job["tipo"],
         }
+        if "resultados" in job:
+            out["resultados"] = job["resultados"]
+        return out
 
 
 def obter_dados_job_gzip(job_id: str) -> Optional[bytes]:
@@ -900,6 +1126,10 @@ FECHAMENTO_HTML = r"""<!DOCTYPE html>
     <button type="button" class="source-tab" data-source="arquivos">
       <span class="st-title">📁 Importar Arquivos (.html)</span>
       <span class="st-desc">Modo manual: suba arquivos HTML exportados do painel e planilhas .xlsx</span>
+    </button>
+    <button type="button" class="source-tab" data-source="historico">
+      <span class="st-title">📊 Histórico Mensal</span>
+      <span class="st-desc">Selecione a cidade, extraia meses anteriores e acompanhe o gráfico anual do PDF</span>
     </button>
   </div>
 
@@ -1123,29 +1353,85 @@ FECHAMENTO_HTML = r"""<!DOCTYPE html>
     <div id="log-diretoria"></div>
   </div>
 
-  <!-- 3. HISTÓRICO MENSAL -->
-  <div class="panel no-print" id="historico-panel">
-    <h2>3. Histórico mensal (comparação anual)</h2>
-    <p class="hint">Preencha manualmente os meses já fechados antes de usar o sistema. Ao gerar um Fechamento Mensal, o percentual do mês é salvo automaticamente no servidor para uso da página de comparativo anual.</p>
-
-    <div class="field-row" style="grid-template-columns:140px 1fr;">
-      <div class="field">
-        <label for="f-historico-ano">Ano</label>
-        <input type="number" id="f-historico-ano" />
+  <!-- 3. ABA DEDICADA: HISTÓRICO MENSAL (COMPARAÇÃO ANUAL) -->
+  <div class="panel no-print" id="historico-panel" style="display:none;">
+    <div class="hist-header-row">
+      <div>
+        <h2>📊 Histórico Mensal · Comparativo Anual</h2>
+        <p class="hint" style="margin-bottom:0;">Selecione a cidade e o ano para visualizar o gráfico anual, extrair meses anteriores diretamente da Inlog / Sistema LC ou editar valores manualmente. Todo relatório de Fechamento Mensal gerado salva automaticamente o percentual do mês neste histórico para o PDF.</p>
       </div>
     </div>
 
-    <div id="historico-months-grid" style="display:grid; grid-template-columns:repeat(6, 1fr); gap:10px; margin-top:4px;"></div>
-
-    <div class="btn-row">
-      <button class="btn btn-primary" id="btn-historico-salvar" type="button">Salvar histórico</button>
-      <span id="historico-hint" style="font-size:11.5px; color:var(--muted);"></span>
+    <div class="field-row hist-filter-row" style="margin-top:16px;">
+      <div class="field">
+        <label for="hist-cidade">Cidade / Contrato</label>
+        <select id="hist-cidade"></select>
+      </div>
+      <div class="field">
+        <label for="f-historico-ano">Ano de Referência</label>
+        <input type="number" id="f-historico-ano" min="2020" max="2100" />
+      </div>
+      <div class="field">
+        <label for="hist-operacao">Operação (Extração)</label>
+        <select id="hist-operacao">
+          <option value="COLETA" selected>Coleta (Domiciliar + Manual)</option>
+          <option value="DOMICILIAR">Coleta Domiciliar</option>
+          <option value="MANUAL">Coleta Manual</option>
+        </select>
+      </div>
     </div>
 
-    <div class="btn-row" style="margin-top:8px;">
-      <button class="btn btn-secondary" id="btn-historico-export" type="button" style="font-size:11.5px; padding:7px 14px;">Exportar backup (.json)</button>
-      <button class="btn btn-secondary" id="btn-historico-import" type="button" style="font-size:11.5px; padding:7px 14px;">Importar backup (.json)</button>
-      <input type="file" accept=".json" id="file-historico-import" style="display:none;" />
+    <!-- Barra de extração automática da Inlog / Sistema LC -->
+    <div class="hist-extract-box">
+      <div class="hist-extract-info">
+        <div class="hist-extract-title">⚡ Extração automática de meses anteriores (Inlog / Sistema LC)</div>
+        <div class="hist-extract-sub">Calcula a taxa geral de coleta de cada mês anterior usando os dados oficiais do sistema e salva automaticamente no servidor para compor o gráfico do PDF.</div>
+      </div>
+      <div class="hist-extract-actions">
+        <button class="btn btn-primary" id="btn-hist-extrair-faltantes" type="button">Extrair meses anteriores faltantes</button>
+        <button class="btn btn-secondary" id="btn-hist-reextrair-todos" type="button" title="Recalcula e atualiza todos os meses até o mês atual">↻ Reextrair todos</button>
+      </div>
+    </div>
+
+    <div id="hist-progress-box" class="sys-progress-box" style="display:none;">
+      <div class="sys-progress-top">
+        <span id="hist-progress-msg">Preparando extração...</span>
+        <span id="hist-progress-pct" class="mono">0%</span>
+      </div>
+      <div class="sys-progress-track"><div class="sys-progress-bar" id="hist-progress-bar"></div></div>
+    </div>
+    <div id="log-historico"></div>
+
+    <!-- Preview ao vivo do gráfico anual do PDF -->
+    <div class="hist-chart-card">
+      <div class="hist-chart-head">
+        <div>
+          <div class="hist-chart-title" id="hist-chart-title">Taxa geral de coleta por mês</div>
+          <div class="hist-chart-sub">Pré-visualização exata do gráfico "Comparativo mensal" incluído no PDF</div>
+        </div>
+        <div class="hist-chart-summary mono" id="hist-chart-summary"></div>
+      </div>
+      <div id="hist-chart-preview"></div>
+    </div>
+
+    <!-- Grade editável dos 12 meses com extração individual -->
+    <div style="margin-top:16px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:8px;">
+        <span style="font-size:11.5px; font-weight:700; color:var(--text3); text-transform:uppercase; letter-spacing:.04em;">Valores mensais salvos (%) — clique em ↻ para extrair um mês específico</span>
+        <span id="historico-hint" style="font-size:12px; font-weight:600; color:var(--green);"></span>
+      </div>
+      <div id="historico-months-grid" class="hist-months-grid"></div>
+    </div>
+
+    <div class="btn-row" style="margin-top:16px; justify-content:space-between;">
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <button class="btn btn-primary" id="btn-historico-salvar" type="button">Salvar alterações manuais</button>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <button class="btn btn-secondary" id="btn-historico-export" type="button" style="font-size:11.5px; padding:7px 14px;">Exportar backup (.json)</button>
+        <button class="btn btn-secondary" id="btn-historico-import" type="button" style="font-size:11.5px; padding:7px 14px;">Importar backup (.json)</button>
+        <input type="file" accept=".json" id="file-historico-import" style="display:none;" />
+      </div>
     </div>
   </div>
 

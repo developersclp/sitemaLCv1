@@ -5745,6 +5745,14 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"sucesso": False, "erro": str(e)}, status=400)
             return
 
+        if path == "/api/fechamento/historico/extrair":
+            try:
+                job = fechamento_coleta.iniciar_job_extracao_historico(engine=engine, params=dados)
+                self._send_json({"sucesso": True, **job})
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=400)
+            return
+
         if path == "/api/fechamento/historico":
             try:
                 action = str(dados.get("action") or "save_year").strip().lower()
