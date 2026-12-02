@@ -862,6 +862,24 @@ def init_db():
                     "INSERT INTO engine_meta (chave, valor) VALUES ('rascol_jaboatao_purge_v1', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+
+            # Migração única após limpeza das rotas de deslocamento nos 20 .gpkg de Jaboatão
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'rascol_jaboatao_malha_clean_v1'")
+            if cur.fetchone() is None:
+                cur.execute(
+                    "DELETE FROM auditoria_detalhes WHERE auditoria_id IN (SELECT id FROM auditorias WHERE contrato_id = 'jaboatao')"
+                )
+                cur.execute("DELETE FROM auditorias WHERE contrato_id = 'jaboatao'")
+                cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = 'jaboatao'")
+                cur.execute(
+                    "DELETE FROM auditorias_periodo_cache WHERE chave LIKE ?",
+                    ("%jaboatao%",),
+                )
+                cur.execute("DELETE FROM malha_projetos WHERE contrato_id = 'jaboatao'")
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('rascol_jaboatao_malha_clean_v1', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 
