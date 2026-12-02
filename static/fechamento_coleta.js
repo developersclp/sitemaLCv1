@@ -2394,41 +2394,172 @@ const Templates = (() => {
     `);
   }
 
-  function pageDiretoriaQualidade(ctx) {
-    const { cities } = ctx;
-    const rows0 = Consolidado.qualidadeRows(cities);
-    const rows = rows0.map((c, i) => {
-      const top3 = i < 3 && c.g.pctNever > 0;
-      const bg = top3 ? 'background:#fdf1ec;' : (i % 2 === 1 ? 'background:#f7f9f7;' : '');
-      const neverColor = top3 ? '#c1432b' : '#3d443f';
-      const pvColor = c.g.pontosViciados > 0 ? '#c1432b' : '#3d443f';
-      const pvWeight = c.g.pontosViciados > 0 ? '700' : '400';
-      return `<div style="display:grid; grid-template-columns:1.9fr 1fr 1fr 1fr; gap:6px; padding:5.5px 8px; align-items:center; ${bg}">
-        <span style="font-size:11px; font-weight:700; color:#141a16; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${Consolidado.label(c)}</span>
-        <span style="font-family:'IBM Plex Mono',monospace; font-size:11px; font-weight:${top3 ? '600' : '400'}; color:${neverColor}; text-align:right;">${FN1(c.g.pctNever)}%</span>
-        <span style="font-family:'IBM Plex Mono',monospace; font-size:10.5px; color:#5c6560; text-align:right;">${FN1(c.g.pctOnce)}%</span>
-        <span style="font-family:'IBM Plex Mono',monospace; font-size:10.5px; font-weight:${pvWeight}; color:${pvColor}; text-align:right;">${c.g.pontosViciados}</span>
+  function pageDiretoriaComparativoAnual(ctx) {
+    const { cities, historicoRede } = ctx;
+    const MS = Charts.MONTH_SHORT;
+    const curIdx = (ctx.header.mes || 1) - 1;
+    const monthsAvg = (historicoRede && historicoRede.monthsAvg) ? historicoRede.monthsAvg : Array(12).fill(null);
+    const monthsCount = (historicoRede && historicoRede.monthsCount) ? historicoRede.monthsCount : Array(12).fill(0);
+    const cityRows = (historicoRede && historicoRede.cityRows) ? historicoRede.cityRows : [];
+    const chart = Charts.monthlyBarsSvg(monthsAvg, curIdx);
+    const present = chart.present;
+
+    const avgAnoRede = present.length
+      ? present.reduce((s, i) => s + monthsAvg[i], 0) / present.length
+      : null;
+    const curVal = monthsAvg[curIdx];
+    const prevIdx = curIdx > 0 ? curIdx - 1 : -1;
+    const prevVal = prevIdx >= 0 ? monthsAvg[prevIdx] : null;
+    const curDelta = (curVal != null && prevVal != null) ? (curVal - prevVal) : null;
+    const bestI = chart.bestI;
+    const worstI = chart.worstI;
+
+    const curSub = curDelta != null
+      ? `<span style="color:${curDelta >= 0 ? '#1f7a4d' : '#c1432b'}; font-weight:700;">${curDelta >= 0 ? '+' : '−'}${FN1(Math.abs(curDelta))} p.p.</span> vs ${MS[prevIdx]}`
+      : `${monthsCount[curIdx] || 0} cidade(s) na base`;
+
+    const kpiCards = [
+      {
+        label: 'Média anual das cidades',
+        val: avgAnoRede != null ? `${FN1(avgAnoRede)}%` : '—',
+        color: '#1f7a4d',
+        sub: `${present.length} de 12 mês(es) com dado`,
+      },
+      {
+        label: `Mês atual (${MS[curIdx]})`,
+        val: curVal != null ? `${FN1(curVal)}%` : '—',
+        color: '#141a16',
+        sub: curSub,
+      },
+      {
+        label: 'Melhor mês do ano',
+        val: bestI >= 0 ? `${MS[bestI]} · ${FN1(monthsAvg[bestI])}%` : '—',
+        color: '#1f7a4d',
+        sub: bestI >= 0 ? `${monthsCount[bestI]} cidade(s) registrada(s)` : 'sem dado',
+      },
+      {
+        label: 'Menor mês do ano',
+        val: worstI >= 0 ? `${MS[worstI]} · ${FN1(monthsAvg[worstI])}%` : '—',
+        color: (worstI >= 0 && present.length > 1) ? '#c1432b' : '#5c6560',
+        sub: worstI >= 0 ? `${monthsCount[worstI]} cidade(s) registrada(s)` : 'sem dado',
+      },
+    ].map(k => `
+      <div style="background:#ffffff; border:1px solid #e3e0d3; border-radius:10px; padding:10px 12px; display:flex; flex-direction:column; gap:3px;">
+        <div style="font-size:9px; font-weight:700; letter-spacing:0.06em; color:#5c6560; text-transform:uppercase;">${k.label}</div>
+        <div style="font-family:'IBM Plex Mono',monospace; font-size:15px; font-weight:700; color:${k.color}; white-space:nowrap;">${k.val}</div>
+        <div style="font-size:9px; color:#8b9189; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${k.sub}</div>
+      </div>`).join('');
+
+    const valColor = v => {
+      if (v == null) return '#b5b8b2';
+      if (v >= 80) return '#1f7a4d';
+      if (v >= 60) return '#a8650c';
+      return '#c1432b';
+    };
+    const gridCols = '1.85fr repeat(12, 0.56fr) 0.7fr';
+
+    const matrixHeader = `
+      <div style="display:grid; grid-template-columns:${gridCols}; gap:2px; padding:4px 6px; border-bottom:1px solid #e3e0d3; align-items:center;">
+        <span style="font-size:8.5px; font-weight:700; color:#5c6560; text-transform:uppercase; letter-spacing:0.04em;">Município</span>
+        ${MS.map((m, idx) => `<span style="font-size:8.5px; font-weight:${idx === curIdx ? '800' : '700'}; color:${idx === curIdx ? '#1f7a4d' : '#5c6560'}; text-align:right;">${m}</span>`).join('')}
+        <span style="font-size:8.5px; font-weight:800; color:#141a16; text-align:right;">Média</span>
       </div>`;
+
+    const matrixRows = cityRows.map((r, i) => {
+      const bg = i % 2 === 1 ? 'background:#f7f9f7;' : '';
+      const cells = r.months.map((v, idx) => {
+        const curBg = idx === curIdx ? 'background:rgba(31,122,77,0.06); border-radius:3px;' : '';
+        return `<span style="font-family:'IBM Plex Mono',monospace; font-size:8.5px; font-weight:${idx === curIdx && v != null ? '700' : '500'}; color:${valColor(v)}; text-align:right; padding:1px 2px; ${curBg}">${v != null ? FN1(v) : '—'}</span>`;
+      }).join('');
+      return `
+        <div style="display:grid; grid-template-columns:${gridCols}; gap:2px; padding:3.5px 6px; align-items:center; ${bg}">
+          <span style="font-size:9.5px; font-weight:700; color:#141a16; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${r.label}</span>
+          ${cells}
+          <span style="font-family:'IBM Plex Mono',monospace; font-size:8.5px; font-weight:700; color:${valColor(r.avgAno)}; text-align:right;">${r.avgAno != null ? FN1(r.avgAno) + '%' : '—'}</span>
+        </div>`;
     }).join('');
+
+    const summaryRow = `
+      <div style="display:grid; grid-template-columns:${gridCols}; gap:2px; padding:5px 6px; align-items:center; background:#edf5f0; border-top:1.5px solid #1f7a4d; border-radius:0 0 6px 6px; margin-top:2px;">
+        <span style="font-size:9.5px; font-weight:800; color:#141a16;">Média das cidades</span>
+        ${monthsAvg.map((v, idx) => `<span style="font-family:'IBM Plex Mono',monospace; font-size:8.5px; font-weight:800; color:${idx === curIdx ? '#141a16' : valColor(v)}; text-align:right; padding:0 2px;">${v != null ? FN1(v) : '—'}</span>`).join('')}
+        <span style="font-family:'IBM Plex Mono',monospace; font-size:9px; font-weight:800; color:#1f7a4d; text-align:right;">${avgAnoRede != null ? FN1(avgAnoRede) + '%' : '—'}</span>
+      </div>`;
+
+    const countRow = `
+      <div style="display:grid; grid-template-columns:${gridCols}; gap:2px; padding:3px 6px; align-items:center;">
+        <span style="font-size:8px; font-weight:600; color:#8b9189;">Cidades na base</span>
+        ${monthsCount.map(n => `<span style="font-family:'IBM Plex Mono',monospace; font-size:8px; color:#8b9189; text-align:right; padding:0 2px;">${n > 0 ? n : '—'}</span>`).join('')}
+        <span style="font-family:'IBM Plex Mono',monospace; font-size:8px; color:#8b9189; text-align:right;">${cities.length}</span>
+      </div>`;
+
+    // Destaques executivos da rede
+    const highlights = [];
+    if (present.length >= 2) {
+      let bestUp = null, bestDown = null;
+      for (let k = 1; k < present.length; k++) {
+        const pI = present[k - 1], cI = present[k];
+        if (cI !== pI + 1) continue;
+        const d = monthsAvg[cI] - monthsAvg[pI];
+        if (!bestUp || d > bestUp.delta) bestUp = { delta: d, from: pI, to: cI };
+        if (!bestDown || d < bestDown.delta) bestDown = { delta: d, from: pI, to: cI };
+      }
+      if (bestUp && bestUp.delta > 0) {
+        highlights.push({ color: '#1f7a4d', text: `Maior avanço mensal da média das cidades: <b>${MS[bestUp.from]} → ${MS[bestUp.to]}</b> (+${FN1(bestUp.delta)} p.p.).` });
+      }
+      if (bestDown && bestDown.delta < 0) {
+        highlights.push({ color: '#c1432b', text: `Maior recuo mensal da média das cidades: <b>${MS[bestDown.from]} → ${MS[bestDown.to]}</b> (−${FN1(Math.abs(bestDown.delta))} p.p.).` });
+      }
+      if (bestI >= 0 && worstI >= 0 && bestI !== worstI) {
+        const amp = monthsAvg[bestI] - monthsAvg[worstI];
+        highlights.push({ color: '#1f7a4d', text: `Amplitude anual da rede: <b>${FN1(amp)} p.p.</b> entre ${MS[worstI]} (${FN1(monthsAvg[worstI])}%) e ${MS[bestI]} (${FN1(monthsAvg[bestI])}%).` });
+      }
+    } else if (present.length === 1) {
+      highlights.push({ color: '#8b9189', text: `Apenas <b>${MS[present[0]]}/${ctx.header.ano}</b> possui média registrada (${FN1(monthsAvg[present[0]])}% com ${monthsCount[present[0]]} cidades). Extraia os meses anteriores na aba Histórico Mensal para completar a curva anual.` });
+    } else {
+      highlights.push({ color: '#8b9189', text: 'Nenhum percentual mensal registrado ainda para este ano. Utilize a aba Histórico Mensal para extrair ou registrar os meses fechados.' });
+    }
+    const acima80Ano = cityRows.filter(r => r.avgAno != null && r.avgAno >= 80).length;
+    if (cityRows.length) {
+      highlights.push({ color: '#4f8f6d', text: `<b>${acima80Ano} de ${cityRows.length}</b> município(s) mantêm média anual acumulada igual ou superior a <b>80,0%</b> em ${ctx.header.ano}.` });
+    }
 
     return pageShell(`
       ${logoRow(ctx.logoSrc)}
       <div style="display:flex; flex-direction:row; justify-content:space-between; align-items:baseline;">
-        <div style="display:flex; flex-direction:column; gap:4px;">
+        <div style="display:flex; flex-direction:column; gap:3px;">
           <div style="font-size:11px; font-weight:700; letter-spacing:0.14em; color:#1f7a4d; text-transform:uppercase;">Fechamento consolidado — ${ctx.header.mesNome} ${ctx.header.ano}</div>
-          <div style="font-size:22px; font-weight:800; color:#141a16;">Qualidade da malha</div>
-          <div style="font-size:12px; color:#8b9189; font-weight:500;">Fonte: relatórios mensais de fechamento por município</div>
+          <div style="font-size:22px; font-weight:800; color:#141a16;">Comparativo mensal — ${ctx.header.ano}</div>
+          <div style="font-size:12px; color:#8b9189; font-weight:500;">Consolidado das ${cities.length} cidades · Média geral de coleta, mês a mês</div>
         </div>
+        <div style="font-size:11px; color:#8b9189; font-weight:600; white-space:nowrap;">Diretoria · ${cities.length} cidades</div>
       </div>
 
-      <div style="background:#ffffff; border:1px solid #e3e0d3; border-radius:12px; padding:14px 18px;">
-        <div style="font-size:12.5px; font-weight:700; color:#141a16; margin-bottom:2px;">Qualidade da malha — segmentos sem coleta e pontos viciados</div>
-        <div style="font-size:10.5px; color:#8b9189; margin-bottom:8px;">ordenado por % de segmentos nunca coletados no mês</div>
-        ${diretoriaTableHeader({ widths: '1.9fr 1fr 1fr 1fr', labels: ['Município', 'Nunca coletado', 'Uma única visita', 'Pontos viciados'] })}
-        <div style="display:flex; flex-direction:column;">${rows}</div>
+      <div style="background:#ffffff; border:1px solid #e3e0d3; border-radius:12px; padding:14px 18px 16px 18px;">
+        <div style="font-size:12.5px; font-weight:700; color:#141a16; margin-bottom:2px;">Média geral de coleta das cidades por mês — ${ctx.header.ano}</div>
+        <div style="font-size:10px; color:#8b9189; margin-bottom:6px;">média mensal entre os municípios com percentual registrado no histórico · meses sem dado aparecem como "sem dado"</div>
+        ${chart.svg}
       </div>
 
-      ${footer(`Fonte: relatórios mensais de fechamento por município · ${ctx.header.mesNome}/${ctx.header.ano}`, ctx.pageNums.qualidade, ctx.pageNums.total)}
+      <div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:10px;">${kpiCards}</div>
+
+      <div style="background:#ffffff; border:1px solid #e3e0d3; border-radius:12px; padding:11px 14px;">
+        <div style="display:flex; flex-direction:row; justify-content:space-between; align-items:baseline; margin-bottom:5px;">
+          <div style="font-size:11.5px; font-weight:700; color:#141a16;">Detalhamento mensal por cidade (%) — ${ctx.header.ano}</div>
+          <div style="font-size:9px; color:#8b9189;">verde ≥ 80% · âmbar 60–79,9% · vermelho &lt; 60%</div>
+        </div>
+        ${matrixHeader}
+        <div style="display:flex; flex-direction:column;">${matrixRows}</div>
+        ${summaryRow}
+        ${countRow}
+      </div>
+
+      <div style="background:#ffffff; border:1px solid #e3e0d3; border-radius:12px; padding:11px 16px;">
+        <div style="font-size:11.5px; font-weight:700; color:#141a16; margin-bottom:6px;">Destaques do ano — média da rede</div>
+        <div style="display:flex; flex-direction:column; gap:5px;">${bulletList(highlights.slice(0, 3))}</div>
+      </div>
+
+      ${footer(`Fonte: histórico mensal consolidado das ${cities.length} cidades · ${ctx.header.mesNome}/${ctx.header.ano}`, ctx.pageNums.comparativoAnual, ctx.pageNums.total)}
     `);
   }
 
@@ -2488,7 +2619,7 @@ const Templates = (() => {
 
   return {
     pageMain, pageTurnos, pageDetalhes, pageComparativo, pageComparativoAnual, pageMesAnterior, pageParcial,
-    pageDiretoriaMain, pageDiretoriaDetalhes, pageDiretoriaQualidade, pageDiretoriaPlanoAcao
+    pageDiretoriaMain, pageDiretoriaDetalhes, pageDiretoriaComparativoAnual, pageDiretoriaPlanoAcao
   };
 })();
 
@@ -3266,6 +3397,8 @@ const Templates = (() => {
     step = logStep('Montando páginas do relatório consolidado…', logSel);
     const refCity = cities.find(c => c.g.hasDaily) || cities[0];
     const header = Header.build('fechamento', refCity.g.periodRange ? null : refCity.g.dates, '', '', refCity.g.periodRange || refCity.g.fallbackPeriod);
+    // Garante histórico atualizado do servidor antes de consolidar a média mensal de todas as cidades
+    await Historico.syncFromServer();
     // Salva automaticamente o percentual fechado de cada cidade no histórico mensal
     for (const c of cities) {
       if (c.nome && c.uf && c.g && typeof c.g.overall === 'number' && !isNaN(c.g.overall) && c.g.overall > 0) {
@@ -3273,14 +3406,50 @@ const Templates = (() => {
       }
     }
     loadHistoricoIntoForm();
+
+    // Monta comparativo mensal consolidado (média das cidades mês a mês)
+    const curMonthIdx = (header.mes || 1) - 1;
+    const cityRows = cities.map(c => {
+      const arr = Historico.getYearArray(c.nome, c.uf, header.ano);
+      if (c.g && typeof c.g.overall === 'number' && !isNaN(c.g.overall) && c.g.overall > 0 && curMonthIdx >= 0 && curMonthIdx < 12) {
+        arr[curMonthIdx] = Math.round(c.g.overall * 100) / 100;
+      }
+      const valid = arr.filter(v => v != null && !isNaN(v));
+      const avgAno = valid.length ? valid.reduce((s, v) => s + v, 0) / valid.length : null;
+      return {
+        label: Consolidado.label(c),
+        nome: c.nome,
+        uf: c.uf,
+        months: arr,
+        avgAno,
+        curVal: (curMonthIdx >= 0 && curMonthIdx < 12) ? arr[curMonthIdx] : null,
+      };
+    }).sort((a, b) => {
+      const va = a.curVal != null ? a.curVal : (a.avgAno != null ? a.avgAno : -1);
+      const vb = b.curVal != null ? b.curVal : (b.avgAno != null ? b.avgAno : -1);
+      if (vb !== va) return vb - va;
+      return a.label.localeCompare(b.label, 'pt-BR');
+    });
+
+    const monthsAvg = Array(12).fill(null);
+    const monthsCount = Array(12).fill(0);
+    for (let m = 0; m < 12; m++) {
+      const vals = cityRows.map(r => r.months[m]).filter(v => v != null && !isNaN(v));
+      monthsCount[m] = vals.length;
+      if (vals.length) {
+        monthsAvg[m] = Math.round((vals.reduce((s, v) => s + v, 0) / vals.length) * 100) / 100;
+      }
+    }
+    const historicoRede = { ano: header.ano, monthsAvg, monthsCount, cityRows };
+
     const logoSrc = await resolveLogoSrc();
-    const pageNums = { total: 4, main: 1, detalhes: 2, qualidade: 3, planoAcao: 4 };
-    const ctx = { header, logoSrc, cities, agg, pageNums };
+    const pageNums = { total: 4, main: 1, detalhes: 2, comparativoAnual: 3, planoAcao: 4 };
+    const ctx = { header, logoSrc, cities, agg, historicoRede, pageNums };
 
     const pagesHtml = [
       Templates.pageDiretoriaMain(ctx),
       Templates.pageDiretoriaDetalhes(ctx),
-      Templates.pageDiretoriaQualidade(ctx),
+      Templates.pageDiretoriaComparativoAnual(ctx),
       Templates.pageDiretoriaPlanoAcao(ctx),
     ];
     $('#pages').innerHTML = pagesHtml.map(html => `<div class="page-shell">${html}</div>`).join('');
