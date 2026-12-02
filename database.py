@@ -854,7 +854,10 @@ def init_db():
                 )
                 cur.execute("DELETE FROM auditorias WHERE contrato_id = 'jaboatao'")
                 cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = 'jaboatao'")
-                cur.execute("DELETE FROM auditorias_periodo_cache WHERE chave LIKE '%jaboatao%'")
+                cur.execute(
+                    "DELETE FROM auditorias_periodo_cache WHERE chave LIKE ?",
+                    ("%jaboatao%",),
+                )
                 cur.execute(
                     "INSERT INTO engine_meta (chave, valor) VALUES ('rascol_jaboatao_purge_v1', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
