@@ -712,15 +712,20 @@ class HeatmapEngine:
                         else:
                             with conn_w:
                                 cur_w.execute(
-                                    "DELETE FROM auditorias WHERE contrato_id = ? AND data_iso = ? AND turno = ?",
-                                    (contrato_id, data_iso, turno_chave),
-                                )
-                                cur_w.execute(
                                     """
                                     INSERT INTO auditorias (
                                         contrato_id, data_iso, turno, pct_cobertura, km_total, km_coletado,
                                         km_omissao, total_vias, vias_omissao, placas_ativas_json, criado_em
                                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    ON CONFLICT (contrato_id, data_iso, turno) DO UPDATE SET
+                                        pct_cobertura = excluded.pct_cobertura,
+                                        km_total = excluded.km_total,
+                                        km_coletado = excluded.km_coletado,
+                                        km_omissao = excluded.km_omissao,
+                                        total_vias = excluded.total_vias,
+                                        vias_omissao = excluded.vias_omissao,
+                                        placas_ativas_json = excluded.placas_ativas_json,
+                                        criado_em = excluded.criado_em
                                     """,
                                     (
                                         contrato_id,
@@ -736,7 +741,16 @@ class HeatmapEngine:
                                         datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                                     ),
                                 )
-                                audit_id = cur_w.lastrowid
+                                cur_w.execute(
+                                    "SELECT id FROM auditorias WHERE contrato_id = ? AND data_iso = ? AND turno = ?",
+                                    (contrato_id, data_iso, turno_chave),
+                                )
+                                row_aud_id = cur_w.fetchone()
+                                audit_id = int(row_aud_id["id"]) if row_aud_id else cur_w.lastrowid
+                                cur_w.execute(
+                                    "DELETE FROM auditoria_detalhes WHERE auditoria_id = ?",
+                                    (audit_id,),
+                                )
                                 detalhes_com_id = [
                                     (audit_id, seg_id, st, p_resp)
                                     for seg_id, st, p_resp in detalhes_validos

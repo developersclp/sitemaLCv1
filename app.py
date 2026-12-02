@@ -4444,7 +4444,10 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             for ck in cookies_out:
                 self.send_header("Set-Cookie", ck)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
 
     def _send_json(self, data: object, status: int = 200, extra_headers: Optional[Dict[str, str]] = None):
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
