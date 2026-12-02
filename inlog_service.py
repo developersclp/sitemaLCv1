@@ -31,6 +31,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 import database as db
+from rascol_service import RascolService
 
 
 def carregar_env():
@@ -212,6 +213,7 @@ class InlogService:
         adapter = HTTPAdapter(pool_connections=10, pool_maxsize=20, max_retries=retry_policy)
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
+        self.rascol = RascolService()
         self._garantir_tabela_janelas()
 
     def _garantir_tabela_janelas(self):
@@ -295,8 +297,8 @@ class InlogService:
                 if conn is not None:
                     conn.close()
 
-    def is_configured(self) -> bool:
-        """Verifica se credenciais reais foram informadas no .env."""
+    def _inlog_api_configured(self) -> bool:
+        """Verifica se credenciais reais da Inlog foram informadas no .env."""
         return bool(
             self.client_id
             and self.client_secret
@@ -304,9 +306,25 @@ class InlogService:
             and "seu_" not in self.client_id
         )
 
+    def is_configured(self, contrato_id: Optional[str] = None) -> bool:
+        """Verifica se a integração oficial do contrato (Rascol para Jaboatão, Inlog para demais) está configurada."""
+        cid_norm = (identificar_contrato(contrato_id) or str(contrato_id or "").lower().strip()) if contrato_id else ""
+        if cid_norm == "jaboatao":
+            return self.rascol.is_configured()
+        if not cid_norm or cid_norm in ("all", "todas"):
+            return self._inlog_api_configured() or self.rascol.is_configured()
+        return self._inlog_api_configured()
+
+    def is_online_for_contrato(self, contrato_id: Optional[str] = None) -> bool:
+        """Verifica se a API responsável pelo contrato está autenticando e disponível."""
+        cid_norm = (identificar_contrato(contrato_id) or str(contrato_id or "").lower().strip()) if contrato_id else ""
+        if cid_norm == "jaboatao":
+            return self.rascol.is_configured() and self.rascol.check_auth()
+        return self._inlog_api_configured() and (self.get_token() is not None)
+
     def get_token(self, force: bool = False) -> Optional[str]:
         """Obtém ou renova token Bearer via OAuth2 client_credentials (thread-safe)."""
-        if not self.is_configured():
+        if not self._inlog_api_configured():
             return "TOKEN_SIMULADO_LOCAR"
 
         with self._token_lock:
@@ -351,7 +369,7 @@ class InlogService:
         self, endpoint_path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 20
     ) -> Tuple[bool, Any, int, str]:
         """Executa GET autenticado na API Inlog com auto-renovação de token em HTTP 401 e log de auditoria."""
-        if not self.is_configured():
+        if not self._inlog_api_configured():
             return False, None, 0, "Credenciais Inlog não configuradas"
 
         url = f"{self.base_url}{endpoint_path}"
@@ -467,41 +485,59 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
-            return self._mock_veiculos(cid_norm or "jaboatao")
+        if cid_norm == "jaboatao":
+            if self.rascol.is_configured():
+                return self.rascol.get_veiculos_tempo_real(operacao=operacao, force_refresh=force_refresh)
+            return self._mock_veiculos("jaboatao")
 
-        cache_key = "veiculos_tempo_real_all"
-        agora = time.time()
-        todos = None
+        todos: Optional[List[Dict[str, Any]]] = None
+        if not self._inlog_api_configured():
+            todos = []
+        else:
+            cache_key = "veiculos_tempo_real_all"
+            agora = time.time()
 
-        if not force_refresh:
-            with self._cache_lock:
-                cached = self._mem_cache.get(cache_key)
-                if cached and (agora - cached[0]) < 15.0:
-                    todos = cached[1]
-
-        if todos is None:
-            sucesso, dados, _, _ = self._request_get("/api/Veiculos/TempoReal", timeout=20)
-            if sucesso and isinstance(dados, list):
-                todos = dados
+            if not force_refresh:
                 with self._cache_lock:
-                    self._mem_cache[cache_key] = (time.time(), todos)
-                self._persistir_veiculos_tempo_real(todos)
-            else:
-                todos = self._ler_veiculos_tempo_real_db()
+                    cached = self._mem_cache.get(cache_key)
+                    if cached and (agora - cached[0]) < 15.0:
+                        todos = cached[1]
+
+            if todos is None:
+                sucesso, dados, _, _ = self._request_get("/api/Veiculos/TempoReal", timeout=20)
+                if sucesso and isinstance(dados, list):
+                    todos = dados
+                    with self._cache_lock:
+                        self._mem_cache[cache_key] = (time.time(), todos)
+                    self._persistir_veiculos_tempo_real(todos)
+                else:
+                    todos = self._ler_veiculos_tempo_real_db()
 
         filtrados = []
-        for v in todos:
+        for v in todos or []:
+            if cid_norm is None and identificar_contrato(
+                " ".join(str(g.get("descricao") or "") for g in (v.get("gruposControle") or []))
+            ) == "jaboatao":
+                continue
             if self._filtrar_operacao_veiculo(v, cid_norm, operacao):
                 filtrados.append(v)
 
         # Fallback apenas se a cidade não tiver nenhum veículo em DOMICILIAR/SELETIVA/30 DIAS (ex: Várzea)
         if not filtrados and cid_norm and operacao and normalizar_ascii(operacao) == "COLETA":
-            for v in todos:
+            for v in todos or []:
                 if self._filtrar_operacao_veiculo(v, cid_norm, "TODAS"):
                     grupos = [normalizar_ascii(g.get("descricao")) for g in (v.get("gruposControle") or []) if identificar_contrato(g.get("descricao")) == cid_norm]
                     if any("ONIBUS" not in g and "OFICINA" not in g for g in grupos):
                         filtrados.append(v)
+
+        if cid_norm is None and self.rascol.is_configured():
+            try:
+                filtrados.extend(self.rascol.get_veiculos_tempo_real(operacao=operacao, force_refresh=force_refresh))
+            except Exception as e:
+                print(f"[RASCOL] Aviso ao consultar Veiculos TempoReal: {e}")
+
+        if not filtrados and not self._inlog_api_configured() and not self.rascol.is_configured():
+            return self._mock_veiculos(cid_norm or "cabo")
 
         return filtrados
 
@@ -647,7 +683,12 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
+        if cid_norm == "jaboatao":
+            return self.rascol.get_setores_tempo_real(force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_setores_tempo_real(force_refresh=force_refresh)
             return []
 
         with self._setores_rt_lock:
@@ -689,7 +730,14 @@ class InlogService:
                     finally:
                         conn_chk.close()
 
-        return self._ler_setores_tempo_real_db(cid_norm)
+        res_inlog = self._ler_setores_tempo_real_db(cid_norm)
+        if cid_norm is None and self.rascol.is_configured():
+            res_inlog = [s for s in res_inlog if s.get("contrato_id") != "jaboatao"]
+            try:
+                res_inlog.extend(self.rascol.get_setores_tempo_real(force_refresh=force_refresh))
+            except Exception as e:
+                print(f"[RASCOL] Aviso ao consultar Setores TempoReal: {e}")
+        return res_inlog
 
     def _persistir_setores_tempo_real(self, setores_rt: List[Dict[str, Any]]):
         registros = []
@@ -811,7 +859,12 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
+        if cid_norm == "jaboatao":
+            return self.rascol.get_relatorio_diario(data_iso, force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_relatorio_diario(data_iso, force_refresh=force_refresh)
             return []
 
         hoje_str = datetime.now().strftime("%Y-%m-%d")
@@ -826,7 +879,13 @@ class InlogService:
                     cached_all = self._rd_mem_cache[data_iso]
                     if cid_norm:
                         return [x for x in cached_all if x.get("contrato_id") == cid_norm]
-                    return list(cached_all)
+                    out_cached = [x for x in cached_all if x.get("contrato_id") != "jaboatao"]
+                    if self.rascol.is_configured():
+                        try:
+                            out_cached.extend(self.rascol.get_relatorio_diario(data_iso, force_refresh=force_refresh))
+                        except Exception:
+                            pass
+                    return out_cached
 
             usar_cache = False
             if self._recent_fetch_valid(fetch_key, 20.0):
@@ -854,7 +913,13 @@ class InlogService:
                         self._atualizar_fetch_ate("__RD__", data_iso, f"{data_iso}T23:59:59")
                     if cid_norm:
                         return [x for x in items_mem if x.get("contrato_id") == cid_norm]
-                    return list(items_mem)
+                    out_all = [x for x in items_mem if x.get("contrato_id") != "jaboatao"]
+                    if self.rascol.is_configured():
+                        try:
+                            out_all.extend(self.rascol.get_relatorio_diario(data_iso, force_refresh=force_refresh))
+                        except Exception as e:
+                            print(f"[RASCOL] Aviso ao mesclar RD ({data_iso}): {e}")
+                    return out_all
 
             lidos_db = self._ler_relatorios_diarios_db(data_iso, None)
             if lidos_db and data_iso < hoje_str:
@@ -864,7 +929,13 @@ class InlogService:
                     self._rd_mem_cache.popitem(last=False)
             if cid_norm:
                 return [x for x in lidos_db if x.get("contrato_id") == cid_norm]
-            return lidos_db
+            out_db = [x for x in lidos_db if x.get("contrato_id") != "jaboatao"]
+            if self.rascol.is_configured():
+                try:
+                    out_db.extend(self.rascol.get_relatorio_diario(data_iso, force_refresh=force_refresh))
+                except Exception as e:
+                    print(f"[RASCOL] Aviso ao mesclar RD DB ({data_iso}): {e}")
+            return out_db
 
     def _persistir_relatorios_diarios(self, data_iso: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         registros = []
@@ -977,8 +1048,15 @@ class InlogService:
                     "SELECT * FROM inlog_relatorios_diarios WHERE data_iso = ? ORDER BY grupo_controle, placa",
                     (data_iso,),
                 ).fetchall()
-            return [
-                {
+            out = []
+            for r in rows:
+                macros = json.loads(r["macros_json"] or "[]")
+                mot = ""
+                for m in macros:
+                    if str(m.get("campo") or "").upper() == "MOTORISTA_NOME" and m.get("valor"):
+                        mot = str(m["valor"]).strip()
+                        break
+                out.append({
                     "dataExecucao": r["data_execucao"],
                     "grupoControle": r["grupo_controle"],
                     "operacao": r["operacao"],
@@ -987,13 +1065,13 @@ class InlogService:
                     "veiculo": r["veiculo"],
                     "placa": r["placa"],
                     "controle": r["controle"],
-                    "macros": json.loads(r["macros_json"] or "[]"),
+                    "macros": macros,
                     "pesoTotalKg": r["peso_total_kg"],
                     "tickets": json.loads(r["tickets_json"] or "[]"),
+                    "motorista": mot,
                     "contrato_id": r["contrato_id"],
-                }
-                for r in rows
-            ]
+                })
+            return out
         except Exception:
             return []
         finally:
@@ -1022,7 +1100,7 @@ class InlogService:
             finally:
                 conn.close()
 
-        if not usar_cache:
+        if not usar_cache and self._inlog_api_configured():
             sucesso, dados, _, _ = self._request_get("/api/Veiculos", timeout=20)
             if sucesso and isinstance(dados, list):
                 registros = [
@@ -1064,6 +1142,12 @@ class InlogService:
                     finally:
                         conn.close()
 
+        if self.rascol.is_configured():
+            try:
+                self.rascol._sincronizar_catalogo_frota(force=force_refresh)
+            except Exception as e:
+                print(f"[RASCOL] Aviso ao sincronizar veículos Rascol: {e}")
+
         conn = db.get_connection()
         try:
             rows = conn.execute("SELECT * FROM inlog_veiculos ORDER BY placa").fetchall()
@@ -1094,7 +1178,12 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
+        if cid_norm == "jaboatao":
+            return self.rascol.get_cadastro_setores(force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_cadastro_setores(force_refresh=force_refresh)
             return []
 
         usar_cache = False
@@ -1111,7 +1200,7 @@ class InlogService:
             finally:
                 conn.close()
 
-        if not usar_cache:
+        if not usar_cache and self._inlog_api_configured():
             sucesso, dados, _, _ = self._request_get("/api/Setores", timeout=20)
             if sucesso and isinstance(dados, list):
                 registros = []
@@ -1123,6 +1212,8 @@ class InlogService:
                     grupo = str(s.get("grupoSetor") or "").strip()
                     desc = str(s.get("descricao") or "").strip()
                     cid = identificar_contrato(macro) or identificar_contrato(grupo) or identificar_contrato(desc)
+                    if cid == "jaboatao":
+                        continue
                     registros.append((
                         ident,
                         desc,
@@ -1157,6 +1248,12 @@ class InlogService:
                             )
                     finally:
                         conn.close()
+
+        if self.rascol.is_configured() and (cid_norm is None):
+            try:
+                self.rascol.get_cadastro_setores(force_refresh=force_refresh)
+            except Exception as e:
+                print(f"[RASCOL] Aviso ao sincronizar setores Rascol: {e}")
 
         conn = db.get_connection()
         try:
@@ -1209,7 +1306,7 @@ class InlogService:
             finally:
                 conn.close()
 
-        if not usar_cache:
+        if not usar_cache and self._inlog_api_configured():
             sucesso, dados, _, _ = self._request_get("/api/Motoristas", timeout=20)
             if sucesso and isinstance(dados, list):
                 registros = [
@@ -1234,6 +1331,12 @@ class InlogService:
                     finally:
                         conn.close()
 
+        if self.rascol.is_configured():
+            try:
+                self.rascol.get_cadastro_motoristas(force_refresh=force_refresh)
+            except Exception as e:
+                print(f"[RASCOL] Aviso ao sincronizar motoristas Rascol: {e}")
+
         conn = db.get_connection()
         try:
             rows = conn.execute("SELECT matricula, nome FROM inlog_motoristas ORDER BY nome").fetchall()
@@ -1252,7 +1355,12 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
+        if cid_norm == "jaboatao":
+            return self.rascol.get_alarmes(data_iso, force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_alarmes(data_iso, force_refresh=force_refresh)
             return []
 
         janela = self._janela_24h(data_iso, respeitar_5min=True)
@@ -1379,6 +1487,12 @@ class InlogService:
                     "informacao": info_val,
                     "contrato_id": r["contrato_id"],
                 })
+            if cid_norm is None and self.rascol.is_configured():
+                out = [x for x in out if x.get("contrato_id") != "jaboatao"]
+                try:
+                    out.extend(self.rascol.get_alarmes(data_iso, force_refresh=force_refresh))
+                except Exception:
+                    pass
             return out
         finally:
             conn.close()
@@ -1440,6 +1554,7 @@ class InlogService:
         data_iso: str,
         force_refresh: bool = False,
         ate_hora: Optional[str] = None,
+        contrato_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Busca histórico GPS real de 24h da placa na data informada.
@@ -1449,11 +1564,15 @@ class InlogService:
           e evita lotar o disco do PostgreSQL com milhões de pontos brutos históricos).
         - Caso o banco esteja com disco cheio, retorna os pontos diretamente da memória.
         """
+        cid_norm = identificar_contrato(contrato_id) or (contrato_id.lower().strip() if contrato_id else None)
+        if (cid_norm == "jaboatao" or self.rascol.eh_placa_rascol(placa)) and self.rascol.is_configured():
+            return self.rascol.get_historico_gps(placa, data_iso, force_refresh=force_refresh, ate_hora=ate_hora)
+
         placa_hifen = formatar_placa_hifen(placa)
         if not placa_hifen:
             return []
 
-        if not self.is_configured():
+        if not self._inlog_api_configured():
             return self._mock_gps(placa_hifen, data_iso)
 
         janela = self._janela_24h(data_iso, respeitar_5min=True)
@@ -1582,11 +1701,15 @@ class InlogService:
           - OLINDA / PAULISTA: `05:00` de `data_iso` até `07:00` de `data_iso + 1`
         Filtra e consolida diretamente em memória para máxima performance e resiliência.
         """
+        cid_norm = identificar_contrato(contrato_id) or (contrato_id.lower().strip() if contrato_id else None)
+        if (cid_norm == "jaboatao" or self.rascol.eh_placa_rascol(placa)) and self.rascol.is_configured():
+            return self.rascol.get_historico_gps_janela_operacional(placa, data_iso, force_refresh=force_refresh)
+
         placa_hifen = formatar_placa_hifen(placa)
         if not placa_hifen:
             return []
 
-        if not self.is_configured():
+        if not self._inlog_api_configured():
             return self._mock_gps(placa_hifen, data_iso)
 
         win = janela_operacional_cidade(contrato_id, data_iso)
@@ -1758,7 +1881,12 @@ class InlogService:
         if cid_norm in ("todas", "all", ""):
             cid_norm = None
 
-        if not self.is_configured():
+        if cid_norm == "jaboatao":
+            return self.rascol.get_falhas(data_iso, force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_falhas(data_iso, force_refresh=force_refresh)
             return []
 
         janela = self._janela_24h(data_iso, respeitar_5min=True)
@@ -1861,7 +1989,7 @@ class InlogService:
                     "SELECT * FROM inlog_falhas WHERE data_iso = ? ORDER BY data_hora_inicio DESC",
                     (data_iso,),
                 ).fetchall()
-            return [
+            out_f = [
                 {
                     "placa": r["placa"],
                     "identificador": r["identificador"],
@@ -1885,6 +2013,13 @@ class InlogService:
                 }
                 for r in rows
             ]
+            if cid_norm is None and self.rascol.is_configured():
+                out_f = [x for x in out_f if x.get("contrato_id") != "jaboatao"]
+                try:
+                    out_f.extend(self.rascol.get_falhas(data_iso, force_refresh=force_refresh))
+                except Exception:
+                    pass
+            return out_f
         finally:
             conn.close()
 
@@ -1905,7 +2040,12 @@ class InlogService:
 
         placa_hifen = formatar_placa_hifen(placa) if placa else None
 
-        if not self.is_configured():
+        if (cid_norm == "jaboatao" or (placa_hifen and self.rascol.eh_placa_rascol(placa_hifen))) and self.rascol.is_configured():
+            return self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh)
+
+        if not self._inlog_api_configured():
+            if cid_norm is None and self.rascol.is_configured():
+                return self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh)
             return []
 
         hoje_str = datetime.now().strftime("%Y-%m-%d")
@@ -2032,6 +2172,12 @@ class InlogService:
                 if extras:
                     item.update(extras)
                 out.append(item)
+            if cid_norm is None and self.rascol.is_configured():
+                out = [x for x in out if x.get("contrato_id") != "jaboatao"]
+                try:
+                    out.extend(self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh))
+                except Exception:
+                    pass
             return out
         finally:
             conn.close()
@@ -2040,18 +2186,43 @@ class InlogService:
     # STATUS / SAÚDE DA CONEXÃO
     # --------------------------------------------------------------------------
     def status_conexao(self) -> Dict[str, Any]:
-        """Verifica saúde da conexão com a Inlog e retorna diagnóstico."""
-        if not self.is_configured():
-            return {"status": "SIMULAÇÃO", "mensagem": "Credenciais não configuradas (.env)"}
+        """Verifica saúde da conexão com a Inlog e Rascol e retorna diagnóstico."""
+        ras_st = self.rascol.status_conexao() if self.rascol.is_configured() else {"status": "OFFLINE", "mensagem": "Rascol não configurada"}
+        if not self._inlog_api_configured():
+            return {
+                "status": "SIMULAÇÃO" if ras_st.get("status") != "ONLINE" else "PARCIAL",
+                "mensagem": f"Inlog não configurada | Rascol: {ras_st.get('mensagem')}",
+                "rascol_status": ras_st.get("status"),
+                "rascol_mensagem": ras_st.get("mensagem"),
+                "rascol_filial_id": self.rascol.filial_id,
+            }
 
         token = self.get_token()
         if not token:
-            return {"status": "ERRO_AUTH", "mensagem": "Falha ao obter token OAuth2"}
+            return {
+                "status": "ERRO_AUTH",
+                "mensagem": "Falha ao obter token OAuth2",
+                "rascol_status": ras_st.get("status"),
+                "rascol_mensagem": ras_st.get("mensagem"),
+                "rascol_filial_id": self.rascol.filial_id,
+            }
 
         sucesso, dados, code, msg = self._request_get("/api/Veiculos/TempoReal", timeout=15)
         if sucesso and isinstance(dados, list):
-            return {"status": "ONLINE", "mensagem": f"Inlog ativa — {len(dados)} veículos em tempo real"}
-        return {"status": "ERRO_API", "mensagem": f"HTTP {code}: {msg}"}
+            return {
+                "status": "ONLINE",
+                "mensagem": f"Inlog ativa — {len(dados)} veículos em tempo real | {ras_st.get('mensagem')}",
+                "rascol_status": ras_st.get("status"),
+                "rascol_mensagem": ras_st.get("mensagem"),
+                "rascol_filial_id": self.rascol.filial_id,
+            }
+        return {
+            "status": "ERRO_API",
+            "mensagem": f"HTTP {code}: {msg}",
+            "rascol_status": ras_st.get("status"),
+            "rascol_mensagem": ras_st.get("mensagem"),
+            "rascol_filial_id": self.rascol.filial_id,
+        }
 
     # --------------------------------------------------------------------------
     # SIMULAÇÃO APENAS QUANDO CREDENCIAIS NÃO ESTÃO CONFIGURADAS

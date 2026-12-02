@@ -971,6 +971,10 @@ def _parse_rd_dia(
         if cid_gc:
             entry["grupos_cids"].add(cid_gc)
 
+        mot_item = str(item.get("motorista") or "").strip()
+        if mot_item and not entry["motorista_nome"]:
+            entry["motorista_nome"] = mot_item
+
         peso_reg = float(item.get("pesoTotalKg") or 0.0)
         entry["peso_total_kg"] += peso_reg
         for tk in item.get("tickets") or []:
@@ -1163,6 +1167,18 @@ def _descobrir_zonas_cidade(
         return (lon - ref_lon) * m_per_deg_lon, (lat - ref_lat) * m_per_deg_lat
 
     gar_salvas, ate_salvas = _carregar_geofences_salvas(contrato_id)
+    if contrato_id == "jaboatao" and (not gar_salvas or not ate_salvas):
+        try:
+            from rascol_service import RascolService
+            gar_ras, ate_ras = RascolService().obter_geofences_jaboatao()
+            if not gar_salvas and gar_ras:
+                gar_salvas = gar_ras
+            if not ate_salvas and ate_ras:
+                ate_salvas = ate_ras
+            if gar_salvas or ate_salvas:
+                _salvar_geofences(contrato_id, gar_salvas, ate_salvas)
+        except Exception:
+            pass
     ocorr_garagem_rd: List[Tuple[float, float, str]] = []
     ocorr_garagem_offgrid: List[Tuple[float, float, str]] = []
     ocorr_garagem_urbana: List[Tuple[float, float, str]] = []
@@ -2496,7 +2512,7 @@ def calcular_painel_dia_cidade(
         return vazio
 
     if usar_apenas_db_local is None:
-        if engine.inlog.is_configured() and engine.inlog.get_token() is None:
+        if engine.inlog.is_configured(cid) and not engine.inlog.is_online_for_contrato(cid):
             usar_apenas_db_local = True
         else:
             usar_apenas_db_local = False
@@ -3364,7 +3380,7 @@ def consolidar_painel_mes_cidade(
 
     _emitir(dias_iso[0] if dias_iso else "")
 
-    usar_db_local = bool(engine.inlog.is_configured() and engine.inlog.get_token() is None)
+    usar_db_local = bool(engine.inlog.is_configured(cid) and not engine.inlog.is_online_for_contrato(cid))
 
     with ThreadPoolExecutor(max_workers=min(3, total_dias)) as pool:
         futs = {

@@ -2194,7 +2194,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             document.getElementById('loadingOverlay').style.display = 'flex';
             document.getElementById('loadingText').innerText = sharedSnapshotId
                 ? `Carregando mapa congelado de ${CIDADES_MAPA[cidade] || cidade}...`
-                : `Sincronizando ${CIDADES_MAPA[cidade] || cidade} com a API Inlog...`;
+                : `Sincronizando ${CIDADES_MAPA[cidade] || cidade} com a API ${cidade === 'jaboatao' ? 'Rascol' : 'Inlog'}...`;
 
             try {
                 let url;
@@ -2763,8 +2763,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         function renderizarResultado() {
             const r = currentAudit.resumo;
             const badge = document.getElementById('inlogStatusBadge');
-            const isOnline = String(r.status_inlog).toUpperCase().includes('ONLINE');
-            document.getElementById('inlogStatusText').innerText = isOnline ? 'INLOG ONLINE' : 'CACHE LOCAL';
+            const stUpper = String(r.status_inlog).toUpperCase();
+            const isOnline = stUpper.includes('ONLINE');
+            const isRascol = stUpper.includes('RASCOL');
+            document.getElementById('inlogStatusText').innerText = isOnline
+                ? (isRascol ? 'RASCOL ONLINE' : 'INLOG ONLINE')
+                : 'CACHE LOCAL';
             badge.title = r.status_inlog;
             badge.classList.toggle('offline', !isOnline);
 
@@ -3154,6 +3158,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
             const data = document.getElementById('inputData').value;
             document.getElementById('centralCidadeLabel').innerText = CIDADES_MAPA[cidade] || cidade;
             document.getElementById('centralDataLabel').innerText = data;
+            const modalTitleEl = document.querySelector('#modalCentralInlog .modal-title');
+            const modalSubEl = document.querySelector('#modalCentralInlog .modal-subtitle');
+            if (modalTitleEl && modalTitleEl.firstChild) {
+                modalTitleEl.firstChild.textContent = (cidade === 'jaboatao')
+                    ? 'Central de Dados Rascol · '
+                    : 'Central de Dados Inlog · ';
+            }
+            if (modalSubEl) {
+                modalSubEl.textContent = (cidade === 'jaboatao')
+                    ? 'Dados oficiais em tempo real e históricos sincronizados diretamente da API RasSystem (Rascol)'
+                    : 'Dados oficiais em tempo real e históricos sincronizados diretamente da Inlog.Integration.Coleta.Api';
+            }
             document.getElementById('modalCentralInlog').style.display = 'flex';
             selecionarAbaCentral(tab, false);
         }

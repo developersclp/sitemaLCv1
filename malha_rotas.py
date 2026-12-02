@@ -104,6 +104,8 @@ def _normalizar_trecho_agenda(texto: Any) -> str:
     raw = re.sub(r"\.GPKG$", "", raw, flags=re.IGNORECASE)
     raw = re.sub(r"^ROTA[_\s-]*FINAL[_\s-]*", "", raw, flags=re.IGNORECASE)
     t = normalizar_ascii(raw)
+    t = re.sub(r"\bSCDDM(?=\s|\d|$)", "SCDD ", t)
+    t = re.sub(r"\bSCDNM(?=\s|\d|$)", "SCDN ", t)
     t = re.sub(r"([A-Z])(\d)", r"\1 \2", t)
     t = re.sub(r"\b(\d+)([A-Z]+)", r"\1 \2", t)
 
@@ -748,6 +750,16 @@ def resolver_rota_setor(
     Setores operacionais sem rota de coleta (APOIO, OFICINA, DESCARREGO, ENTULHO...) retornam None.
     """
     codigo = extrair_codigo_setor(setor_inlog)
+    if not codigo and str(contrato_id or "").lower().strip() == "jaboatao":
+        m_num = re.fullmatch(r"\s*0*(\d{1,3})\s*", str(setor_inlog or ""))
+        if m_num:
+            num_j = int(m_num.group(1))
+            if num_j == 111:
+                num_j = 1
+            for r_j in listar_rotas_cidade(contrato_id):
+                if r_j.get("codigo") and r_j["codigo"][1] == num_j:
+                    codigo = r_j["codigo"]
+                    break
     if not codigo:
         return None
     rotas = listar_rotas_cidade(contrato_id)
@@ -842,6 +854,8 @@ def _extensao_coords(coords: List[List[float]]) -> float:
 
 
 def _ler_gpkg(path: str, colunas_desejadas: List[str], com_geometria: bool = True):
+    import shapely
+    import shapely.geometry
     import pyogrio
 
     info = pyogrio.read_info(path)

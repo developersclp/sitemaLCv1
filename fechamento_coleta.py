@@ -354,7 +354,7 @@ def construir_raw_cidade(
     dias = _dias_operacionais(inicio_iso, fim_efetivo)
 
     segs, centro = _carregar_segmentos_e_centro(cid)
-    inlog_cfg = bool(getattr(engine, "inlog", None) and engine.inlog.is_configured())
+    inlog_cfg = bool(getattr(engine, "inlog", None) and engine.inlog.is_configured(cid))
 
     # 1. Verifica caches existentes e processa dias faltantes em paralelo (sem gravar bloat extra)
     audit_ids: Dict[str, int] = {}

@@ -922,10 +922,12 @@
                 '</tr>';
 
             if (exp) {
+                var ehRascol = (state.cidade === 'jaboatao') || (state.dados && state.dados.resumo && state.dados.resumo.contrato_id === 'jaboatao');
+                var platNome = ehRascol ? 'Rascol' : 'Inlog';
                 var subRows = (s.caminhoes || []).map(function (c) {
                     var inlogTag = c.confirmado_inlog
-                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real Inlog">✓ RD Inlog</span>'
-                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na Inlog)">GPS Rota</span>';
+                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real ' + platNome + '">✓ RD ' + platNome + '</span>'
+                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na ' + platNome + ')">GPS Rota</span>';
                     return '<tr>' +
                         '<td><b>' + esc(c.placa) + '</b>' + inlogTag + '</td>' +
                         '<td><span class="pt-badge ' + (c.eh_principal ? 'pt-badge-pri' : 'pt-badge-apoio') + '">' + esc(c.papel) + '</span></td>' +
@@ -1017,10 +1019,12 @@
                 '</tr>';
 
             if (exp) {
+                var ehRascolC = (state.cidade === 'jaboatao') || (state.dados && state.dados.resumo && state.dados.resumo.contrato_id === 'jaboatao');
+                var platNomeC = ehRascolC ? 'Rascol' : 'Inlog';
                 var setCards = (c.setores_atendidos || []).map(function (sa) {
                     var inlogCamTag = sa.confirmado_inlog
-                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real Inlog">✓ RD Inlog</span>'
-                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na Inlog)">GPS Rota</span>';
+                        ? ' <span class="pt-badge pt-badge-ok" title="Vínculo oficial registrado no Relatório Diário / Tempo Real ' + platNomeC + '">✓ RD ' + platNomeC + '</span>'
+                        : ' <span class="pt-badge" style="background:#EFF6FF;color:#1D4ED8;border:1px solid #BFDBFE;" title="Coleta comprovada por GPS na rota oficial (sem abertura de controle eletrônico deste setor na ' + platNomeC + ')">GPS Rota</span>';
                     return '<tr>' +
                         '<td><b>' + esc(sa.setor) + '</b>' + inlogCamTag + '</td>' +
                         '<td>' + (isMes ? (sa.dias + ' dias') : (esc(sa.entrada_hhmm) + ' → ' + esc(sa.saida_hhmm))) + '</td>' +

@@ -2932,6 +2932,13 @@ def sincronizar_setor_inlog_remoto(
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Atalho autenticado para sincronizar/deduplicar setor na Inlog fora de um job ativo."""
+    if str(contrato_id or "").lower().strip() == "jaboatao":
+        return {
+            "sucesso": True,
+            "plataforma": "rascol",
+            "ignorada_inlog": True,
+            "mensagem": "Jaboatão utiliza Rascol (RasSystem) — pacote Shapefile pronto para importação manual no Rascol.",
+        }
     client = InlogEditorRotasClient(log_cb=log_cb)
     client.login(usuario_inlog or INLOG_DEFAULT_USER, senha_inlog or INLOG_DEFAULT_PASS)
     return client.sincronizar_e_deduplicar_setor_inlog(
@@ -3050,10 +3057,18 @@ def iniciar_job_publicacao_inlog(
                 f"FREQ='{resumo_setor['frequencia']}' ({resumo_setor['clusters']} cluster(s)).",
             )
 
+            eh_jaboatao_rascol = str(contrato_id or "").lower().strip() == "jaboatao"
+            if eh_jaboatao_rascol:
+                _log_job(
+                    job_id,
+                    "ℹ️ Jaboatão utiliza plataforma Rascol (RasSystem). Publicação automática no EditorRotas Inlog "
+                    "não se aplica; mantendo atualização local e pacotes Shapefile (.zip) prontos para importação no Rascol.",
+                )
+
             res_gis = None
             res_sync_setor = None
             client: Optional[InlogEditorRotasClient] = None
-            if atualizar_setor_gis or publicar_inlog:
+            if (not eh_jaboatao_rascol) and (atualizar_setor_gis or publicar_inlog):
                 client = InlogEditorRotasClient(log_cb=lambda m: _log_job(job_id, m))
                 client.login(usuario_inlog or INLOG_DEFAULT_USER, senha_inlog or INLOG_DEFAULT_PASS)
                 _atualizar_job(job_id, progresso=33)
@@ -3069,7 +3084,7 @@ def iniciar_job_publicacao_inlog(
                     _log_job(job_id, f"⚠️ Aviso ao sincronizar setor no SetoresBack antes do GIS Eyes: {exc_sync}")
                 _atualizar_job(job_id, progresso=38)
 
-            if atualizar_setor_gis:
+            if atualizar_setor_gis and not eh_jaboatao_rascol:
                 if os.name != "nt" or sys.platform != "win32" or not localizar_clientetvt4_exe():
                     motivo = (
                         "Servidor Linux/nuvem sem acesso ao aplicativo Windows clientetvt4.exe. "
@@ -3110,7 +3125,7 @@ def iniciar_job_publicacao_inlog(
                 )
 
             res_inlog = None
-            if publicar_inlog:
+            if publicar_inlog and not eh_jaboatao_rascol:
                 if client is None:
                     client = InlogEditorRotasClient(log_cb=lambda m: _log_job(job_id, m))
                     client.login(usuario_inlog or INLOG_DEFAULT_USER, senha_inlog or INLOG_DEFAULT_PASS)

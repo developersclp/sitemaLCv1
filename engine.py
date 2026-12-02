@@ -442,15 +442,16 @@ class HeatmapEngine:
                             placas_salvas = []
 
                         placas_simuladas = {"LOC-1010", "LOC-2020"}
+                        api_cfg = self.inlog.is_configured(contrato_id)
                         somente_placas_simuladas = (
-                            self.inlog.is_configured()
+                            api_cfg
                             and bool(placas_salvas)
                             and all(str(p).upper().strip() in placas_simuladas for p in placas_salvas)
                         )
                         sem_placas_reais = (len(placas_salvas) == 0) or somente_placas_simuladas
                         auditoria_vazia = (
                             float(audit_existente["pct_cobertura"] or 0.0) <= 0.0
-                            and (sem_placas_reais or self.inlog.is_configured())
+                            and (sem_placas_reais or api_cfg)
                             and data_iso <= datetime.now().strftime("%Y-%m-%d")
                         )
                         idade_cache_seg = 999999.0
@@ -685,7 +686,7 @@ class HeatmapEngine:
         malha_alterada = False
         audit_id: Optional[int] = None
         nao_persistir_zero = (
-            self.inlog.is_configured()
+            self.inlog.is_configured(contrato_id)
             and total_pontos_gps == 0
             and pct_cobertura <= 0.0
             and len(segmentos) > 0
@@ -895,7 +896,11 @@ class HeatmapEngine:
                 "total_pontos_gps": total_pontos_gps,
                 "centro": [c_row["centro_lat"], c_row["centro_lon"]] if c_row else [-8.1930, -34.9364],
                 "zoom": c_row["zoom_padrao"] if c_row else 12,
-                "status_inlog": "ONLINE (INLOG OFICIAL)" if self.inlog.is_configured() else "SIMULAÇÃO COM DADOS LOCAIS",
+                "status_inlog": (
+                    ("ONLINE (RASCOL OFICIAL)" if contrato_id == "jaboatao" else "ONLINE (INLOG OFICIAL)")
+                    if self.inlog.is_configured(contrato_id)
+                    else "SIMULAÇÃO COM DADOS LOCAIS"
+                ),
                 "sem_malha_viaria": True,
                 "frequencia_dia": malha_rotas.info_frequencia_data(data_iso),
             },
@@ -1145,7 +1150,11 @@ class HeatmapEngine:
             "total_pontos_gps": total_pontos_gps,
             "centro": [c_row["centro_lat"], c_row["centro_lon"]] if c_row else [-8.1930, -34.9364],
             "zoom": c_row["zoom_padrao"] if c_row else 12,
-            "status_inlog": "ONLINE (INLOG OFICIAL)" if self.inlog.is_configured() else "SIMULAÇÃO COM DADOS LOCAIS",
+            "status_inlog": (
+                ("ONLINE (RASCOL OFICIAL)" if audit_row["contrato_id"] == "jaboatao" else "ONLINE (INLOG OFICIAL)")
+                if self.inlog.is_configured(audit_row["contrato_id"])
+                else "SIMULAÇÃO COM DADOS LOCAIS"
+            ),
             "sem_malha_viaria": False,
             "frequencia_dia": malha_rotas.info_frequencia_data(audit_row["data_iso"]),
         }
@@ -1400,7 +1409,7 @@ class HeatmapEngine:
                 "situacao": "APONTADO",
                 "pct_inlog": None,
                 "peso_kg": float(item.get("pesoTotalKg") or 0.0),
-                "motorista": "",
+                "motorista": str(item.get("motorista") or ""),
             })
             if rota:
                 setor_vinculo.setdefault(apelido, {"placas": set(), "situacao": "APONTADO", "pct_inlog": None})["placas"].add(pl)

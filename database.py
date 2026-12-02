@@ -845,6 +845,20 @@ def init_db():
                 contratos_iniciais,
             )
             cur.execute("DELETE FROM contratos WHERE id = 'varzea'")
+
+            # Migração única para invalidar caches vazios pré-Rascol de Jaboatão
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'rascol_jaboatao_purge_v1'")
+            if cur.fetchone() is None:
+                cur.execute(
+                    "DELETE FROM auditoria_detalhes WHERE auditoria_id IN (SELECT id FROM auditorias WHERE contrato_id = 'jaboatao')"
+                )
+                cur.execute("DELETE FROM auditorias WHERE contrato_id = 'jaboatao'")
+                cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = 'jaboatao'")
+                cur.execute("DELETE FROM auditorias_periodo_cache WHERE chave LIKE '%jaboatao%'")
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('rascol_jaboatao_purge_v1', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 
