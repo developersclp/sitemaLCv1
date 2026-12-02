@@ -881,7 +881,14 @@
             btn.addEventListener('click', function (ev) {
                 ev.stopPropagation();
                 var d = btn.getAttribute('data-drill-data');
-                if (d) abrirDiaDoMes(d);
+                if (!d) return;
+                state.mesBackup = { mes: state.mes, dados: state.dados, jobId: state.jobId };
+                state.modo = 'dia';
+                state.data = d;
+                state.abaAtiva = 'timeline';
+                if ($('ptBtnVoltarMes')) $('ptBtnVoltarMes').style.display = 'inline-flex';
+                sincronizarControlesTopo();
+                carregarDados(false);
             });
         });
     }
