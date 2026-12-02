@@ -13,7 +13,7 @@
         cidade: 'cabo',
         data: '',
         mes: '',
-        abaAtiva: 'setores',   // 'setores' | 'caminhoes' | 'timeline' | 'ciclo' | 'insights'
+        abaAtiva: 'setores',   // 'setores' | 'semana' | 'caminhoes' | 'timeline' | 'ciclo' | 'insights'
         ganttModo: 'caminhao', // 'caminhao' | 'setor'
         turnoFiltro: 'all',
         setorFiltro: 'all',
@@ -22,6 +22,8 @@
         sortSetor: { col: 'codigo', dir: 1 },
         sortCam: { col: 'tempo_setor_s', dir: -1 },
         expandSetor: {},
+        expandSemana: {},
+        somenteAlertasSemana: false,
         expandCam: {},
         jobId: null,
         pollTimer: null,
@@ -600,9 +602,14 @@
             '</div>'
         ].join('');
 
+        if (!isMes && state.abaAtiva === 'semana') {
+            state.abaAtiva = 'setores';
+        }
+
         var tabsHtml = [
             '<div class="pt-tabs">',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'setores' ? 'active' : '') + '" data-tab="setores">🗺️ Relação de Setores & Caminhões</button>',
+            (isMes ? '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'semana' ? 'active' : '') + '" data-tab="semana">📅 Tempo Médio × Dia da Semana</button>' : ''),
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'caminhoes' ? 'active' : '') + '" data-tab="caminhoes">🚛 Frota & Jornada Completa</button>',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'timeline' ? 'active' : '') + '" data-tab="timeline">' + (isMes ? '📈 Evolução Diária do Mês' : '⏱️ Linha do Tempo Gantt 24h') + '</button>',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'ciclo' ? 'active' : '') + '" data-tab="ciclo">⚖️ Garagem, Trajetos & Aterro</button>',
@@ -638,10 +645,245 @@
         var box = $('ptTabContent');
         if (!box || !state.dados) return;
         if (state.abaAtiva === 'setores') renderAbaSetores(box);
+        else if (state.abaAtiva === 'semana') renderAbaSemana(box);
         else if (state.abaAtiva === 'caminhoes') renderAbaCaminhoes(box);
         else if (state.abaAtiva === 'timeline') renderAbaTimeline(box);
         else if (state.abaAtiva === 'ciclo') renderAbaCiclo(box);
         else renderAbaInsights(box);
+    }
+
+    function renderAbaSemana(box) {
+        var setoresBase = filtrarSetores();
+        var nomesDias = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+        var nomesLongos = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+
+        // Verifica se há operação aos domingos para decidir se exibe a coluna Dom
+        var temDomingo = setoresBase.some(function (s) {
+            return s.por_dia_semana && s.por_dia_semana['6'];
+        });
+        var diasCols = temDomingo ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+
+        // Calcula estatísticas gerais de desvios e médias por dia da semana
+        var qtdMuitoAbaixo = 0;
+        var qtdAbaixo = 0;
+        var somaPorDia = {};
+        var cntPorDia = {};
+        var topAlertas = [];
+
+        setoresBase.forEach(function (s) {
+            var pds = s.por_dia_semana || {};
+            diasCols.forEach(function (wi) {
+                var cell = pds[String(wi)];
+                if (!cell) return;
+                somaPorDia[wi] = (somaPorDia[wi] || 0) + Number(cell.tempo_medio_s || 0);
+                cntPorDia[wi] = (cntPorDia[wi] || 0) + 1;
+                if (cell.status_desvio === 'muito_abaixo') {
+                    qtdMuitoAbaixo++;
+                    topAlertas.push({
+                        setor: s.codigo,
+                        dia: nomesDias[wi],
+                        desvio: cell.desvio_pct,
+                        tempo_s: cell.tempo_medio_s,
+                        media_s: s.tempo_efetivo_medio_s
+                    });
+                } else if (cell.status_desvio === 'abaixo') {
+                    qtdAbaixo++;
+                }
+            });
+        });
+
+        topAlertas.sort(function (a, b) { return a.desvio - b.desvio; });
+
+        var menorDia = null, maiorDia = null;
+        diasCols.forEach(function (wi) {
+            if (!cntPorDia[wi]) return;
+            var med = somaPorDia[wi] / cntPorDia[wi];
+            if (!menorDia || med < menorDia.med) menorDia = { idx: wi, med: med };
+            if (!maiorDia || med > maiorDia.med) maiorDia = { idx: wi, med: med };
+        });
+
+        // Aplica filtro rápido "somente setores com alerta" se ativo
+        var setoresExibidos = setoresBase;
+        if (state.somenteAlertasSemana) {
+            setoresExibidos = setoresBase.filter(function (s) {
+                var pds = s.por_dia_semana || {};
+                return diasCols.some(function (wi) {
+                    var c = pds[String(wi)];
+                    return c && (c.status_desvio === 'muito_abaixo' || c.status_desvio === 'abaixo');
+                });
+            });
+        }
+
+        // Banner de resumo e alertas
+        var summaryHtml = [
+            '<div class="pt-wk-summary">',
+            '  <div class="pt-wk-stat ' + (qtdMuitoAbaixo > 0 ? 'pt-wk-stat-danger' : 'pt-wk-stat-ok') + '">',
+            '    <div class="pt-wk-stat-lbl">ALERTAS MUITO ABAIXO (≤ -20%)</div>',
+            '    <div class="pt-wk-stat-val">' + qtdMuitoAbaixo + ' <span class="pt-wk-stat-sub">ocorrência(s) · ' + qtdAbaixo + ' moderada(s) (-10% a -20%)</span></div>',
+            '  </div>',
+            '  <div class="pt-wk-stat">',
+            '    <div class="pt-wk-stat-lbl">DIA DA SEMANA MAIS BAIXO (MÉDIA)</div>',
+            '    <div class="pt-wk-stat-val">' + (menorDia ? (nomesLongos[menorDia.idx] + ' · ' + fmtDur(menorDia.med)) : '--') + '</div>',
+            '  </div>',
+            '  <div class="pt-wk-stat">',
+            '    <div class="pt-wk-stat-lbl">DIA DA SEMANA MAIS LONGO (MÉDIA)</div>',
+            '    <div class="pt-wk-stat-val">' + (maiorDia ? (nomesLongos[maiorDia.idx] + ' · ' + fmtDur(maiorDia.med)) : '--') + '</div>',
+            '  </div>',
+            '</div>'
+        ].join('');
+
+        var alertasBannerHtml = '';
+        if (topAlertas.length > 0) {
+            var chips = topAlertas.slice(0, 6).map(function (a) {
+                return '<span class="pt-wk-alert-chip"><strong>' + esc(a.setor) + '</strong> · ' + a.dia + ': ' + fmtDur(a.tempo_s) + ' <em>(' + a.desvio.toFixed(0) + '% vs média ' + fmtDur(a.media_s) + ')</em></span>';
+            }).join('');
+            alertasBannerHtml = '<div class="pt-wk-alerts-bar"><span class="pt-wk-alerts-title">⚠️ Principais desvios abaixo da média:</span>' + chips + '</div>';
+        }
+
+        var thDias = diasCols.map(function (wi) {
+            return '<th style="text-align:center;">' + nomesDias[wi] + '</th>';
+        }).join('');
+
+        var rowsHtml = setoresExibidos.map(function (s) {
+            var pds = s.por_dia_semana || {};
+            var exp = Boolean(state.expandSemana[s.codigo]);
+            var badgeTurno = s.turno === 'NOTURNO'
+                ? '<span class="pt-badge pt-badge-noturno">Noturno</span>'
+                : '<span class="pt-badge pt-badge-diurno">Diurno</span>';
+
+            var temAlertaLinha = false;
+            var tdsDias = diasCols.map(function (wi) {
+                var cell = pds[String(wi)];
+                if (!cell) {
+                    return '<td class="pt-wk-cell pt-wk-empty">—</td>';
+                }
+                var st = cell.status_desvio || 'normal';
+                var desv = Number(cell.desvio_pct || 0);
+                var cls = 'pt-wk-normal';
+                var tagHtml = '';
+                if (st === 'muito_abaixo') {
+                    cls = 'pt-wk-very-low';
+                    temAlertaLinha = true;
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-vlow">▼ ' + desv.toFixed(0) + '%</span>';
+                } else if (st === 'abaixo') {
+                    cls = 'pt-wk-low';
+                    temAlertaLinha = true;
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-low">▼ ' + desv.toFixed(0) + '%</span>';
+                } else if (st === 'muito_acima') {
+                    cls = 'pt-wk-high';
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-high">▲ +' + desv.toFixed(0) + '%</span>';
+                } else if (st === 'acima') {
+                    cls = 'pt-wk-above';
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-above">▲ +' + desv.toFixed(0) + '%</span>';
+                } else {
+                    var sinal = desv > 0 ? '+' : '';
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-norm">' + sinal + desv.toFixed(0) + '%</span>';
+                }
+
+                var tooltip = nomesLongos[wi] + ' · Média: ' + fmtDur(cell.tempo_medio_s) +
+                    ' (' + cell.qtd_dias + 'x no mês, ' + fmtNum(cell.pct_cobertura_media, 1) + '% cob.)' +
+                    '\nDesvio vs média do setor: ' + (desv > 0 ? '+' : '') + desv.toFixed(1) + '%';
+
+                return '<td class="pt-wk-cell ' + cls + '" title="' + esc(tooltip) + '">' +
+                    '<div class="pt-wk-time">' + fmtDur(cell.tempo_medio_s) + '</div>' +
+                    '<div class="pt-wk-meta">' + tagHtml + ' <span class="pt-wk-cnt">' + cell.qtd_dias + 'x</span></div>' +
+                    '</td>';
+            }).join('');
+
+            var rowHtml = '<tr class="pt-row-main ' + (exp ? 'pt-row-expanded' : '') + '" data-wk-setor="' + esc(s.codigo) + '">' +
+                '<td><strong>' + (exp ? '▾ ' : '▸ ') + esc(s.codigo) + '</strong> ' + badgeTurno +
+                (temAlertaLinha ? ' <span class="pt-wk-dot-alert" title="Possui dia(s) abaixo da média">●</span>' : '') +
+                '<div style="font-size:0.66rem;color:#64748B;">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + ' dias · ' + fmtNum(s.pct_cobertura, 1) + '% cob.</div></td>' +
+                '<td style="text-align:center;background:#F8FAFC;"><strong>' + fmtDur(s.tempo_efetivo_medio_s) + '</strong><div style="font-size:0.65rem;color:#64748B;">média mês</div></td>' +
+                tdsDias +
+                '</tr>';
+
+            if (exp) {
+                var detCols = diasCols.map(function (wi) {
+                    var cell = pds[String(wi)];
+                    if (!cell || !cell.ocorrencias || !cell.ocorrencias.length) {
+                        return '<div class="pt-wk-det-col"><div class="pt-wk-det-head">' + nomesDias[wi] + '</div><div class="pt-wk-det-empty">Sem operação</div></div>';
+                    }
+                    var items = cell.ocorrencias.map(function (o) {
+                        var desvDia = s.tempo_efetivo_medio_s > 60 ? ((o.tempo_s - s.tempo_efetivo_medio_s) / s.tempo_efetivo_medio_s * 100) : 0;
+                        var lowCls = desvDia <= -20 ? ' is-low' : '';
+                        return '<button type="button" class="pt-wk-day-pill' + lowCls + '" data-drill-data="' + esc(o.data_iso) + '" title="Clique para abrir o dia ' + esc(o.data_fmt) + ' (' + esc(o.placa || 'sem placa') + ')">' +
+                            '<span>' + esc(o.data_fmt) + '</span><strong>' + fmtDur(o.tempo_s) + '</strong>' +
+                            '</button>';
+                    }).join('');
+                    return '<div class="pt-wk-det-col">' +
+                        '<div class="pt-wk-det-head">' + nomesDias[wi] + ' <span>(' + fmtDur(cell.tempo_medio_s) + ')</span></div>' +
+                        '<div class="pt-wk-det-list">' + items + '</div>' +
+                        '</div>';
+                }).join('');
+
+                rowHtml += '<tr class="pt-expand-row"><td colspan="' + (diasCols.length + 2) + '">' +
+                    '<div style="font-size:0.73rem;font-weight:800;color:#0F766E;margin-bottom:8px;">📆 Execuções individuais de ' + esc(s.codigo) + ' no mês (clique em uma data para abrir o dia completo):</div>' +
+                    '<div class="pt-wk-det-grid">' + detCols + '</div>' +
+                    '</td></tr>';
+            }
+            return rowHtml;
+        }).join('');
+
+        // Linha de rodapé com a média geral por dia da semana
+        var mediaGeralSetores = setoresBase.length
+            ? setoresBase.reduce(function (acc, s) { return acc + Number(s.tempo_efetivo_medio_s || 0); }, 0) / setoresBase.length
+            : 0;
+        var tfootDias = diasCols.map(function (wi) {
+            if (!cntPorDia[wi]) return '<td style="text-align:center;color:#94A3B8;">—</td>';
+            var med = somaPorDia[wi] / cntPorDia[wi];
+            return '<td style="text-align:center;"><strong>' + fmtDur(med) + '</strong><div style="font-size:0.64rem;color:#64748B;">' + cntPorDia[wi] + ' set.</div></td>';
+        }).join('');
+
+        box.innerHTML = [
+            summaryHtml,
+            alertasBannerHtml,
+            '<div class="pt-panel">',
+            '  <div class="pt-panel-head">',
+            '    <div>',
+            '      <h3>Tempo Médio por Setor × Dia da Semana (' + setoresExibidos.length + ' setor(es))</h3>',
+            '      <div class="pt-wk-legend">',
+            '        <span><i class="pt-wk-sw pt-wk-very-low"></i> Muito abaixo (≤ -20%)</span>',
+            '        <span><i class="pt-wk-sw pt-wk-low"></i> Abaixo (-10% a -20%)</span>',
+            '        <span><i class="pt-wk-sw pt-wk-normal"></i> Normal</span>',
+            '        <span><i class="pt-wk-sw pt-wk-high"></i> Muito acima (≥ +20%)</span>',
+            '      </div>',
+            '    </div>',
+            '    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">',
+            '      <button type="button" class="pt-btn-sm ' + (state.somenteAlertasSemana ? 'pt-btn-alert-on' : '') + '" id="ptBtnFiltroAlertasSemana">' + (state.somenteAlertasSemana ? '✓ Mostrando só alertas' : '⚠️ Filtrar só setores com alerta') + '</button>',
+            '    </div>',
+            '  </div>',
+            '  <div class="pt-table-wrap"><table class="pt-table pt-wk-table">',
+            '    <thead><tr><th>Setor</th><th style="text-align:center;">Média Mês</th>' + thDias + '</tr></thead>',
+            '    <tbody>' + (rowsHtml || '<tr><td colspan="' + (diasCols.length + 2) + '" style="text-align:center;color:#64748B;padding:24px;">Nenhum setor encontrado com os filtros atuais.</td></tr>') + '</tbody>',
+            (setoresBase.length ? '    <tfoot><tr class="pt-wk-foot"><td><strong>MÉDIA GERAL DOS SETORES</strong></td><td style="text-align:center;"><strong>' + fmtDur(mediaGeralSetores) + '</strong></td>' + tfootDias + '</tr></tfoot>' : ''),
+            '  </table></div>',
+            '</div>'
+        ].join('');
+
+        var btnAlerta = $('ptBtnFiltroAlertasSemana');
+        if (btnAlerta) {
+            btnAlerta.addEventListener('click', function () {
+                state.somenteAlertasSemana = !state.somenteAlertasSemana;
+                renderAbaSemana(box);
+            });
+        }
+
+        box.querySelectorAll('tr[data-wk-setor]').forEach(function (tr) {
+            tr.addEventListener('click', function () {
+                var cod = tr.getAttribute('data-wk-setor');
+                state.expandSemana[cod] = !state.expandSemana[cod];
+                renderAbaSemana(box);
+            });
+        });
+
+        box.querySelectorAll('.pt-wk-day-pill[data-drill-data]').forEach(function (btn) {
+            btn.addEventListener('click', function (ev) {
+                ev.stopPropagation();
+                var d = btn.getAttribute('data-drill-data');
+                if (d) abrirDiaDoMes(d);
+            });
+        });
     }
 
     function renderAbaSetores(box) {

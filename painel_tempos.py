@@ -3503,6 +3503,7 @@ def consolidar_painel_mes_cidade(
             viagens_mes.append(v_copy)
 
         # Agrega Setores do Dia -> Mês
+        wd_idx = dt_obj.weekday()  # 0=Seg .. 6=Dom
         for s in dia_res.get("setores") or []:
             sc = s["codigo"]
             sa = set_agg.setdefault(sc, {
@@ -3516,6 +3517,7 @@ def consolidar_painel_mes_cidade(
                 "fins_s": [],
                 "janelas_s": [],
                 "efetivos_s": [],
+                "por_dia_semana": {i: [] for i in range(7)},
                 "tempo_efetivo_total_s": 0.0,
                 "tempo_movimento_total_s": 0.0,
                 "tempo_parado_total_s": 0.0,
@@ -3540,8 +3542,16 @@ def consolidar_painel_mes_cidade(
                 if s.get("hora_fim_s") is not None:
                     sa["fins_s"].append(float(s["hora_fim_s"]))
                 sa["janelas_s"].append(float(s.get("duracao_janela_s") or 0.0))
-                sa["efetivos_s"].append(float(s.get("tempo_efetivo_s") or 0.0))
-                sa["tempo_efetivo_total_s"] += float(s.get("tempo_efetivo_s") or 0.0)
+                ef_dia_s = float(s.get("tempo_efetivo_s") or 0.0)
+                sa["efetivos_s"].append(ef_dia_s)
+                sa["por_dia_semana"][wd_idx].append({
+                    "data_iso": d_iso,
+                    "data_fmt": dt_obj.strftime("%d/%m"),
+                    "tempo_s": round(ef_dia_s, 1),
+                    "pct_cobertura": float(s.get("pct_cobertura") or 0.0),
+                    "placa": s.get("placa_principal") or "",
+                })
+                sa["tempo_efetivo_total_s"] += ef_dia_s
                 sa["tempo_movimento_total_s"] += float(s.get("tempo_movimento_s") or 0.0)
                 sa["tempo_parado_total_s"] += float(s.get("tempo_parado_s") or 0.0)
                 sa["intervalo_externo_total_s"] += float(s.get("tempo_intervalo_externo_s") or 0.0)
@@ -3717,6 +3727,35 @@ def consolidar_painel_mes_cidade(
                 "saida_hhmm": f"{cs['dias']}d",
             })
 
+        media_ef_setor_s = (ef_tot / d_ex) if sa["dias_executados"] > 0 else 0.0
+        por_dia_sem_out: Dict[str, Any] = {}
+        for wd_i in range(7):
+            occs = sa.get("por_dia_semana", {}).get(wd_i) or []
+            if not occs:
+                por_dia_sem_out[str(wd_i)] = None
+                continue
+            med_wd_s = sum(o["tempo_s"] for o in occs) / len(occs)
+            cob_wd = sum(o["pct_cobertura"] for o in occs) / len(occs)
+            desvio_pct = round(((med_wd_s - media_ef_setor_s) / media_ef_setor_s) * 100.0, 1) if media_ef_setor_s > 60.0 else 0.0
+            if desvio_pct <= -20.0:
+                st_desvio = "muito_abaixo"
+            elif desvio_pct <= -10.0:
+                st_desvio = "abaixo"
+            elif desvio_pct >= 20.0:
+                st_desvio = "muito_acima"
+            elif desvio_pct >= 10.0:
+                st_desvio = "acima"
+            else:
+                st_desvio = "normal"
+            por_dia_sem_out[str(wd_i)] = {
+                "tempo_medio_s": round(med_wd_s, 1),
+                "qtd_dias": len(occs),
+                "pct_cobertura_media": round(cob_wd, 1),
+                "desvio_pct": desvio_pct,
+                "status_desvio": st_desvio,
+                "ocorrencias": occs,
+            }
+
         setores_mes.append({
             "codigo": sc,
             "turno": sa["turno"],
@@ -3731,7 +3770,8 @@ def consolidar_painel_mes_cidade(
             "duracao_janela_min_s": round(min(sa["janelas_s"]), 1) if sa["janelas_s"] else 0.0,
             "duracao_janela_max_s": round(max(sa["janelas_s"]), 1) if sa["janelas_s"] else 0.0,
             "tempo_efetivo_s": round(ef_tot, 1),
-            "tempo_efetivo_medio_s": round(ef_tot / d_ex, 1) if sa["dias_executados"] > 0 else 0.0,
+            "tempo_efetivo_medio_s": round(media_ef_setor_s, 1),
+            "por_dia_semana": por_dia_sem_out,
             "tempo_movimento_s": round(mov_tot, 1),
             "tempo_parado_s": round(sa["tempo_parado_total_s"], 1),
             "tempo_intervalo_externo_s": round(sa["intervalo_externo_total_s"] / d_ex, 1) if sa["dias_executados"] > 0 else 0.0,
@@ -4109,6 +4149,36 @@ def gerar_excel_painel_tempos(dados: Dict[str, Any]) -> Tuple[bytes, str]:
                 ev["viagens_aterro"], ev["peso_total_kg"],
             ])
         _estilizar_aba(ws_ev, [13, 12, 12, 14, 14, 13, 18, 14, 16, 16, 12, 13, 18, 15, 13])
+
+    if modo == "mes" and any(s.get("por_dia_semana") for s in (dados.get("setores") or [])):
+        ws_wk = wb.create_sheet("Tempo x Dia Semana")
+        ws_wk.append([
+            "Setor", "Turno", "Média Mês",
+            "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom",
+            "Alertas Muito Abaixo (≤-20%)"
+        ])
+        nomes_wd = ["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"]
+        for s in dados.get("setores") or []:
+            pds = s.get("por_dia_semana") or {}
+            cols_wd = []
+            alertas = []
+            for wi in range(7):
+                cell = pds.get(str(wi))
+                if not cell:
+                    cols_wd.append("-")
+                else:
+                    desv = cell.get("desvio_pct", 0.0)
+                    sinal = "+" if desv > 0 else ""
+                    cols_wd.append(f"{_fmt_duracao(cell['tempo_medio_s'])} ({sinal}{desv:.0f}%)")
+                    if cell.get("status_desvio") == "muito_abaixo":
+                        alertas.append(f"{nomes_wd[wi]} ({desv:.0f}%)")
+            ws_wk.append([
+                s.get("codigo"), s.get("turno"),
+                _fmt_duracao(s.get("tempo_efetivo_medio_s", 0)),
+                *cols_wd,
+                ", ".join(alertas) if alertas else "OK",
+            ])
+        _estilizar_aba(ws_wk, [16, 11, 13, 16, 16, 16, 16, 16, 16, 14, 28])
 
     buf = io.BytesIO()
     wb.save(buf)
