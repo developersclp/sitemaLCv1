@@ -781,7 +781,7 @@
                 }
 
                 var tooltip = nomesLongos[wi] + ' · Média: ' + fmtDur(cell.tempo_medio_s) +
-                    ' (' + cell.qtd_dias + 'x no mês, ' + fmtNum(cell.pct_cobertura_media, 1) + '% cob.)' +
+                    ' (' + cell.qtd_dias + 'x no mês, ' + Number(cell.pct_cobertura_media || 0).toFixed(1) + '% cob.)' +
                     '\nDesvio vs média do setor: ' + (desv > 0 ? '+' : '') + desv.toFixed(1) + '%';
 
                 return '<td class="pt-wk-cell ' + cls + '" title="' + esc(tooltip) + '">' +
@@ -793,7 +793,7 @@
             var rowHtml = '<tr class="pt-row-main ' + (exp ? 'pt-row-expanded' : '') + '" data-wk-setor="' + esc(s.codigo) + '">' +
                 '<td><strong>' + (exp ? '▾ ' : '▸ ') + esc(s.codigo) + '</strong> ' + badgeTurno +
                 (temAlertaLinha ? ' <span class="pt-wk-dot-alert" title="Possui dia(s) abaixo da média">●</span>' : '') +
-                '<div style="font-size:0.66rem;color:#64748B;">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + ' dias · ' + fmtNum(s.pct_cobertura, 1) + '% cob.</div></td>' +
+                '<div style="font-size:0.66rem;color:#64748B;">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + ' dias · ' + Number(s.pct_cobertura || 0).toFixed(1) + '% cob.</div></td>' +
                 '<td style="text-align:center;background:#F8FAFC;"><strong>' + fmtDur(s.tempo_efetivo_medio_s) + '</strong><div style="font-size:0.65rem;color:#64748B;">média mês</div></td>' +
                 tdsDias +
                 '</tr>';
