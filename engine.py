@@ -1206,147 +1206,173 @@ class HeatmapEngine:
         forcar_reprocessamento: bool = False,
         operacao: str = "COLETA",
     ) -> Dict[str, Any]:
-        """Consolida as auditorias de todas as cidades cadastradas no sistema."""
+        """Consolida as auditorias de todas as cidades cadastradas em modo ultra-rápido (sem 132k geometrias)."""
+        operacao_norm = (operacao or "COLETA").strip().upper()
+        turno_chave = turno if operacao_norm == "COLETA" else f"{turno}|{operacao_norm}"
+
         conn = db.get_connection()
         try:
             cur = conn.cursor()
             cur.execute("SELECT id, nome, centro_lat, centro_lon, zoom_padrao FROM contratos ORDER BY nome")
             contratos = [dict(r) for r in cur.fetchall()]
+            cur.execute(
+                "SELECT * FROM auditorias WHERE data_iso = ? AND turno = ?",
+                (data_iso, turno_chave),
+            )
+            cache_rows = {r["contrato_id"]: dict(r) for r in cur.fetchall()}
         finally:
             conn.close()
 
-        todas_features = []
-        todos_setores = []
-        setor_codes_seen = set()
+        # Identifica cidades sem cache (ou todas se forcar_reprocessamento=True)
+        cidades_faltantes = [
+            c["id"]
+            for c in contratos
+            if forcar_reprocessamento
+            or c["id"] not in cache_rows
+            or int(cache_rows[c["id"]].get("total_vias") or 0) == 0
+        ]
+
+        if cidades_faltantes:
+            import threading
+            if not hasattr(HeatmapEngine, "_all_bg_lock"):
+                HeatmapEngine._all_bg_lock = threading.Lock()
+                HeatmapEngine._all_bg_running = set()
+            bg_key = (data_iso, turno_chave)
+            deve_iniciar = False
+            with HeatmapEngine._all_bg_lock:
+                if bg_key not in HeatmapEngine._all_bg_running:
+                    HeatmapEngine._all_bg_running.add(bg_key)
+                    deve_iniciar = True
+
+            if deve_iniciar:
+                def _rodar_cidades_bg(cids_bg, dt_bg, turno_bg, op_bg, force_bg, key_bg):
+                    try:
+                        with ThreadPoolExecutor(max_workers=3) as pre_pool:
+                            f1 = pre_pool.submit(self.inlog.get_veiculos_tempo_real, force_refresh=force_bg)
+                            f2 = pre_pool.submit(self.inlog.get_relatorio_diario, dt_bg, force_refresh=force_bg)
+                            f3 = pre_pool.submit(self.inlog.get_setores_tempo_real, force_refresh=force_bg)
+                            for f in (f1, f2, f3):
+                                try:
+                                    f.result()
+                                except Exception:
+                                    pass
+                        with ThreadPoolExecutor(max_workers=min(3, len(cids_bg))) as city_pool:
+                            futuros_cid = {
+                                city_pool.submit(
+                                    self.processar_ou_obter_auditoria,
+                                    cid,
+                                    dt_bg,
+                                    turno=turno_bg,
+                                    forcar_reprocessamento=force_bg,
+                                    operacao=op_bg,
+                                    incluir_geojson=False,
+                                ): cid
+                                for cid in cids_bg
+                            }
+                            for fut in as_completed(futuros_cid):
+                                cid_f = futuros_cid[fut]
+                                try:
+                                    fut.result()
+                                except Exception as e:
+                                    print(f"[ENGINE] Erro ao auditar cidade {cid_f} (bg): {e}")
+                    finally:
+                        with HeatmapEngine._all_bg_lock:
+                            HeatmapEngine._all_bg_running.discard(key_bg)
+
+                t_bg = threading.Thread(
+                    target=_rodar_cidades_bg,
+                    args=(list(cidades_faltantes), data_iso, turno, operacao_norm, forcar_reprocessamento, bg_key),
+                    daemon=True,
+                )
+                t_bg.start()
+
         total_km = 0.0
         total_coletado_km = 0.0
         total_omissao_km = 0.0
-        total_manual_km = 0.0
-        total_vias_manuais = 0
+        total_vias_geral = 0
         total_vias_omissao = 0
         placas_ativas_set = set()
-        total_pontos_gps = 0
-        placas_com_gps: Dict[str, int] = {}
         resumos_cidades = []
-        pve_km_planejado = 0.0
-        pve_km_executado = 0.0
-        pve_veiculos = []
-        pve_setores = []
-
-        # Pré-aquece os 3 endpoints globais da Inlog uma única vez em paralelo antes do pool de cidades
-        if forcar_reprocessamento:
-            with ThreadPoolExecutor(max_workers=3) as pre_pool:
-                f1 = pre_pool.submit(self.inlog.get_veiculos_tempo_real, force_refresh=True)
-                f2 = pre_pool.submit(self.inlog.get_relatorio_diario, data_iso, force_refresh=True)
-                f3 = pre_pool.submit(self.inlog.get_setores_tempo_real, force_refresh=True)
-                for f in (f1, f2, f3):
-                    try:
-                        f.result()
-                    except Exception:
-                        pass
-
-        audits_por_cid: Dict[str, Any] = {}
-        with ThreadPoolExecutor(max_workers=2) as city_pool:
-            futuros_cid = {
-                city_pool.submit(
-                    self.processar_ou_obter_auditoria,
-                    c["id"],
-                    data_iso,
-                    turno=turno,
-                    forcar_reprocessamento=forcar_reprocessamento,
-                    operacao=operacao,
-                ): c["id"]
-                for c in contratos
-            }
-            for fut in as_completed(futuros_cid):
-                cid_f = futuros_cid[fut]
-                try:
-                    audits_por_cid[cid_f] = fut.result()
-                except Exception as e:
-                    print(f"[ENGINE] Erro ao auditar cidade {cid_f}: {e}")
 
         for c in contratos:
             c_id = c["id"]
-            try:
-                audit = audits_por_cid.get(c_id)
-                if audit is None:
-                    continue
-                r = audit.get("resumo", {})
-                km_tot = float(r.get("km_total", 0.0) or 0.0)
-                km_col = float(r.get("km_coletado", 0.0) or 0.0)
-                km_omis = float(r.get("km_omissao", 0.0) or 0.0)
-                km_man = float(r.get("km_manual", 0.0) or 0.0)
-                v_man = int(r.get("vias_manual", 0) or 0)
-                v_omis = int(r.get("vias_omissao", 0) or 0)
-
-                total_km += km_tot
-                total_coletado_km += km_col
-                total_omissao_km += km_omis
-                total_manual_km += km_man
-                total_vias_manuais += v_man
-                total_vias_omissao += v_omis
-
-                for p in r.get("placas_ativas", []):
-                    placas_ativas_set.add(p)
-
-                total_pontos_gps += int(r.get("total_pontos_gps", 0) or 0)
-                for p, qtd in r.get("placas_com_gps", {}).items():
-                    placas_com_gps[p] = placas_com_gps.get(p, 0) + qtd
-
-                for feat in audit.get("geojson", {}).get("features", []):
-                    props = feat.get("properties", {})
-                    props["cidade_id"] = c_id
-                    props["cidade_nome"] = c["nome"]
-                    todas_features.append(feat)
-
-                for s in audit.get("setores", []):
-                    s_cod = s.get("codigo", "")
-                    s_key = f"{c_id}:{s_cod}"
-                    if s_key not in setor_codes_seen:
-                        setor_codes_seen.add(s_key)
-                        s_copy = dict(s)
-                        s_copy["cidade_id"] = c_id
-                        s_copy["cidade_nome"] = c["nome"]
-                        todos_setores.append(s_copy)
-
-                pve = audit.get("planejado_vs_executado")
-                if isinstance(pve, list):
-                    for pv in pve:
-                        pv_copy = dict(pv)
-                        pv_copy["cidade"] = c["nome"]
-                        pve_veiculos.append(pv_copy)
-                        pve_km_planejado += float(pv.get("km_planejado", 0.0) or 0.0)
-                        pve_km_executado += float(pv.get("km_executado_planejado", 0.0) or 0.0)
-                elif isinstance(pve, dict):
-                    pve_km_planejado += float(pve.get("km_planejado", 0.0) or 0.0)
-                    pve_km_executado += float(pve.get("km_executado", 0.0) or 0.0)
-                    for pv in pve.get("veiculos", []):
-                        pv_copy = dict(pv)
-                        pv_copy["cidade"] = c["nome"]
-                        pve_veiculos.append(pv_copy)
-
+            row = cache_rows.get(c_id)
+            if not row:
                 resumos_cidades.append({
                     "id": c_id,
                     "nome": c["nome"],
-                    "pct_cobertura": r.get("pct_cobertura", 0.0),
-                    "km_total": km_tot,
-                    "km_coletado": km_col,
-                    "km_omissao": km_omis,
-                    "km_manual": km_man,
-                    "total_vias": len(audit.get("geojson", {}).get("features", [])),
-                    "placas_ativas": len(r.get("placas_ativas", [])),
+                    "centro_lat": c.get("centro_lat"),
+                    "centro_lon": c.get("centro_lon"),
+                    "pct_cobertura": 0.0,
+                    "km_total": 0.0,
+                    "km_coletado": 0.0,
+                    "km_omissao": 0.0,
+                    "km_manual": 0.0,
+                    "total_vias": 0,
+                    "vias_omissao": 0,
+                    "placas_ativas": 0,
                 })
-            except Exception as e:
-                print(f"[ENGINE] Aviso ao consolidar cidade {c_id}: {e}")
+                continue
+
+            km_tot = float(row.get("km_total") or 0.0)
+            km_col = float(row.get("km_coletado") or 0.0)
+            km_omis = float(row.get("km_omissao") or 0.0)
+            tot_v = int(row.get("total_vias") or 0)
+            v_omis = int(row.get("vias_omissao") or 0)
+            pct_c = float(row.get("pct_cobertura") or 0.0)
+            try:
+                placas_c = json.loads(row.get("placas_ativas_json") or "[]")
+            except Exception:
+                placas_c = []
+
+            total_km += km_tot
+            total_coletado_km += km_col
+            total_omissao_km += km_omis
+            total_vias_geral += tot_v
+            total_vias_omissao += v_omis
+            for p in placas_c:
+                placas_ativas_set.add(p)
+
+            resumos_cidades.append({
+                "id": c_id,
+                "nome": c["nome"],
+                "centro_lat": c.get("centro_lat"),
+                "centro_lon": c.get("centro_lon"),
+                "pct_cobertura": round(pct_c, 2),
+                "km_total": round(km_tot, 2),
+                "km_coletado": round(km_col, 2),
+                "km_omissao": round(km_omis, 2),
+                "km_manual": 0.0,
+                "total_vias": tot_v,
+                "vias_omissao": v_omis,
+                "placas_ativas": len(placas_c),
+            })
+
+        # Conta pontos GPS reais do dia no banco em uma única consulta leve
+        total_pontos_gps = 0
+        placas_com_gps: Dict[str, int] = {}
+        try:
+            conn_gps = db.get_connection()
+            try:
+                cur_gps = conn_gps.cursor()
+                cur_gps.execute(
+                    "SELECT placa, COUNT(*) AS qtd FROM inlog_historico_gps WHERE data_iso = ? GROUP BY placa",
+                    (data_iso,),
+                )
+                for rg in cur_gps.fetchall():
+                    q = int(rg["qtd"] or 0)
+                    placas_com_gps[rg["placa"]] = q
+                    total_pontos_gps += q
+            finally:
+                conn_gps.close()
+        except Exception:
+            pass
 
         pct_cobertura = round((total_coletado_km / total_km * 100.0), 2) if total_km > 0 else 0.0
-        pct_manual = round((total_manual_km / total_km * 100.0), 2) if total_km > 0 else 0.0
         try:
             dt_fmt = datetime.strptime(data_iso, "%Y-%m-%d").strftime("%d/%m/%Y")
         except Exception:
             dt_fmt = data_iso
-
-        aderencia_geral = round((pve_km_executado / pve_km_planejado * 100.0), 2) if pve_km_planejado > 0 else 0.0
 
         return {
             "resumo": {
@@ -1360,26 +1386,27 @@ class HeatmapEngine:
                 "km_total": round(total_km, 2),
                 "km_coletado": round(total_coletado_km, 2),
                 "km_omissao": round(total_omissao_km, 2),
-                "km_manual": round(total_manual_km, 2),
-                "vias_manual": total_vias_manuais,
-                "pct_manual": pct_manual,
-                "total_vias": len(todas_features),
+                "km_manual": 0.0,
+                "vias_manual": 0,
+                "pct_manual": 0.0,
+                "total_vias": total_vias_geral,
                 "vias_omissao": total_vias_omissao,
                 "placas_ativas": sorted(list(placas_ativas_set)),
                 "placas_com_gps": placas_com_gps,
                 "total_pontos_gps": total_pontos_gps,
                 "centro": [-14.2350, -51.9253],
                 "zoom": 4,
-                "status_inlog": "ONLINE (INLOG OFICIAL)" if self.inlog.is_configured() else "CONSOLIDADO NACIONAL",
+                "status_inlog": "ONLINE (INLOG + RASCOL)" if self.inlog.is_configured() else "CONSOLIDADO NACIONAL",
                 "sem_malha_viaria": False,
                 "resumos_cidades": resumos_cidades,
+                "cidades_pendentes": len(cidades_faltantes),
                 "frequencia_dia": malha_rotas.info_frequencia_data(data_iso),
             },
-            "setores": todos_setores,
-            "planejado_vs_executado": pve_veiculos,
+            "setores": [],
+            "planejado_vs_executado": [],
             "geojson": {
                 "type": "FeatureCollection",
-                "features": todas_features,
+                "features": [],
             },
         }
 
