@@ -2207,10 +2207,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 }
                 const resp = await fetch(url, { signal });
                 if (reqId !== auditReqSeq) return;
-                if (!resp.ok) {
-                    mostrarToast(`Erro HTTP ${resp.status} ao carregar auditoria. Tente novamente.`);
-                    return;
-                }
                 const dataRes = await resp.json();
                 if (reqId !== auditReqSeq) return;
 
@@ -2928,26 +2924,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 if (p.is_priority) cPrio++;
             });
 
-            const usarResumoAll = (r.contrato_id === 'all' && (!currentFeatures || currentFeatures.length === 0));
-            const pct = usarResumoAll ? Number(r.pct_cobertura || 0) : (totalScopeM > 0 ? (coletadoScopeM / totalScopeM * 100) : 0);
-            const pctManual = usarResumoAll ? Number(r.pct_manual || 0) : (totalScopeM > 0 ? (manualScopeM / totalScopeM * 100) : 0);
-            const manualKm = usarResumoAll ? Number(r.km_manual || 0).toFixed(2) : (manualScopeM / 1000).toFixed(2);
-            const kmColShow = usarResumoAll ? Number(r.km_coletado || 0).toFixed(2) : (coletadoScopeM / 1000).toFixed(2);
-            const kmTotShow = usarResumoAll ? Number(r.km_total || 0).toFixed(2) : (totalScopeM / 1000).toFixed(2);
-            const kmOmiShow = usarResumoAll ? Number(r.km_omissao || 0).toFixed(2) : (omissaoScopeM / 1000).toFixed(2);
-            const viasOmiShow = usarResumoAll ? Number(r.vias_omissao || 0) : cOmi;
-            const viasColShow = usarResumoAll ? Math.max(0, Number(r.total_vias || 0) - Number(r.vias_omissao || 0)) : cCol;
+            const pct = totalScopeM > 0 ? (coletadoScopeM / totalScopeM * 100) : 0;
+            const pctManual = totalScopeM > 0 ? (manualScopeM / totalScopeM * 100) : 0;
+            const manualKm = (manualScopeM / 1000).toFixed(2);
 
             document.getElementById('kpiCobertura').innerText = r.sem_malha_viaria ? 'Sem malha' : (pct.toFixed(2) + ' %');
             document.getElementById('kpiExtensao').innerText = r.sem_malha_viaria
                 ? 'Sem malha viária cadastrada'
-                : `${kmColShow} / ${kmTotShow} km coletados`;
+                : `${(coletadoScopeM / 1000).toFixed(2)} / ${(totalScopeM / 1000).toFixed(2)} km coletados`;
             document.getElementById('kpiTotalKm').innerText = r.sem_malha_viaria ? '-- %' : `${pctManual.toFixed(1)} %`;
             document.getElementById('kpiTotalVias').innerText = r.sem_malha_viaria
                 ? '0% do total foi coleta manual'
                 : `${pctManual.toFixed(1)}% do total foi coleta manual (${manualKm} km)`;
-            document.getElementById('kpiOmitidas').innerText = viasOmiShow + ' vias';
-            document.getElementById('kpiOmitidasKm').innerText = kmOmiShow + ' km pendentes';
+            document.getElementById('kpiOmitidas').innerText = cOmi + ' vias';
+            document.getElementById('kpiOmitidasKm').innerText = (omissaoScopeM / 1000).toFixed(2) + ' km pendentes';
             document.getElementById('kpiCarros').innerText = `${(r.placas_ativas || []).length} veículos`;
             document.getElementById('kpiGpsPontos').innerText = `Pontos GPS reais: ${(r.total_pontos_gps || 0).toLocaleString('pt-BR')}`;
 
@@ -2972,8 +2962,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 if (legTitleEl) legTitleEl.innerText = 'Legenda do Mapa de Execução';
                 if (legDiarioEl) legDiarioEl.style.display = 'block';
                 if (legPeriodoEl) legPeriodoEl.style.display = 'none';
-                document.getElementById('legColetada').innerText = viasColShow;
-                document.getElementById('legNaoColetada').innerText = viasOmiShow;
+                document.getElementById('legColetada').innerText = cCol;
+                document.getElementById('legNaoColetada').innerText = cOmi;
                 document.getElementById('legManual').innerText = cMan;
                 document.getElementById('legGps').innerText = cGps;
                 document.getElementById('legPrioritaria').innerText = cPrio;
@@ -3067,11 +3057,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
             if (btnPrint) {
                 btnPrint.style.display = (cidadeSel !== 'all') ? 'inline-flex' : 'none';
             }
-            if (!window._cityOverviewLayer) {
-                window._cityOverviewLayer = L.layerGroup().addTo(map);
-            }
-            window._cityOverviewLayer.clearLayers();
-
             if (legendAll) {
                 const lista = (resumo && Array.isArray(resumo.resumos_cidades)) ? resumo.resumos_cidades : [];
                 if (cidadeSel === 'all' && lista.length > 0) {
@@ -3079,7 +3064,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
                     lista.forEach(c => {
                         const pctVal = Number(c.pct_cobertura || 0);
                         const cls = pctVal >= 90 ? 'pct-ok' : (pctVal >= 70 ? 'pct-mid' : 'pct-low');
-                        const bgColor = pctVal >= 85 ? '#15803d' : (pctVal >= 65 ? '#b45309' : '#dc2626');
                         const pill = document.createElement('button');
                         pill.type = 'button';
                         pill.className = 'city-pill';
@@ -3093,49 +3077,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
                             }
                         });
                         legendAll.appendChild(pill);
-
-                        const lat = Number(c.centro_lat ?? (CIDADES_COORDENADAS[c.id]?.centro?.[0]));
-                        const lon = Number(c.centro_lon ?? (CIDADES_COORDENADAS[c.id]?.centro?.[1]));
-                        if (!isNaN(lat) && !isNaN(lon)) {
-                            const icon = L.divIcon({
-                                className: 'city-overview-marker',
-                                html: `<div style="background:${bgColor};color:#fff;font-weight:700;font-size:11px;padding:4px 8px;border-radius:999px;white-space:nowrap;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);cursor:pointer;">${escapeHtml(c.nome)} · ${pctVal.toFixed(1)}%</div>`,
-                                iconSize: null,
-                                iconAnchor: [45, 12],
-                            });
-                            const mk = L.marker([lat, lon], { icon })
-                                .bindTooltip(
-                                    `<b>${escapeHtml(c.nome)}</b><br>Cobertura: <b>${pctVal.toFixed(1)}%</b><br>Coletado: ${Number(c.km_coletado || 0).toFixed(1)} / ${Number(c.km_total || 0).toFixed(1)} km<br>Veículos: ${Number(c.placas_ativas || 0)}<br><span style="color:#15803d;">Clique para abrir o mapa da cidade</span>`,
-                                    { direction: 'top', offset: [0, -10] }
-                                )
-                                .on('click', () => {
-                                    const sel = document.getElementById('selectCidade');
-                                    if (sel) {
-                                        sel.value = c.id;
-                                        carregarAuditoria(false);
-                                    }
-                                });
-                            window._cityOverviewLayer.addLayer(mk);
-                        }
                     });
                     legendAll.style.display = 'flex';
-                    if (window._allCitiesPollTimer) {
-                        clearTimeout(window._allCitiesPollTimer);
-                        window._allCitiesPollTimer = null;
-                    }
-                    const pend = Number((resumo && resumo.cidades_pendentes) || 0);
-                    if (pend > 0) {
-                        mostrarToast(`Sincronizando ${pend} cidade(s) restante(s) em segundo plano...`);
-                        window._allCitiesPollTimer = setTimeout(() => {
-                            const selNow = document.getElementById('selectCidade');
-                            if (selNow && selNow.value === 'all') carregarAuditoria(false);
-                        }, 10000);
-                    }
                 } else {
-                    if (window._allCitiesPollTimer) {
-                        clearTimeout(window._allCitiesPollTimer);
-                        window._allCitiesPollTimer = null;
-                    }
                     legendAll.style.display = 'none';
                 }
             }
