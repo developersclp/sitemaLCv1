@@ -3105,10 +3105,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 const [a, m, d] = dataIso.split('-');
                 dataFmt = `${d}/${m}/${a}`;
             }
-            const kpiTxt = (document.getElementById('kpiCobertura')?.innerText || '').replace('%', '').trim();
+            const kpiTxt = (document.getElementById('kpiCobertura')?.innerText || '').replace('%', '').replace(',', '.').trim();
             const pctNum = parseFloat(kpiTxt);
-            const pctStr = !isNaN(pctNum) ? Math.round(pctNum) : Math.round(Number(currentAudit?.resumo?.pct_cobertura || 0));
-            const texto = `${saudacao}\n\nSegue o Mapa de Execução da coleta do dia ${dataFmt}, com percentual de ${pctStr}% através do rastreamento do veículo.`;
+            const pctVal = !isNaN(pctNum) ? pctNum : Number(currentAudit?.resumo?.pct_cobertura || 0);
+            const pctStr = pctVal >= 99.95 ? 100 : Math.min(99, Math.round(pctVal));
+            let texto;
+            if (pctStr >= 100) {
+                texto = `${saudacao}\n\nSegue o Mapa de Execução da coleta do dia ${dataFmt}, com 100% de execução, conforme rastreamento do veículo.\n\n🎉Parabéns à equipe pelo excelente resultado e pelo cumprimento integral da operação!🎉`;
+            } else if (pctStr >= 90) {
+                texto = `${saudacao}\n\nSegue o Mapa de Execução da coleta do dia ${dataFmt}, com percentual de ${pctStr}% através do rastreamento do veículo.\n\nBom resultado! Vamos manter o acompanhamento para alcançar o máximo de execução.`;
+            } else {
+                texto = `${saudacao}\n\nSegue o Mapa de Execução da coleta do dia ${dataFmt}, com ${pctStr}% de execução.\n\n🔴Pedimos atenção ao resultado e acompanhamento das pendências para melhorar o índice de execução.🔴`;
+            }
 
             try {
                 if (navigator.clipboard && navigator.clipboard.writeText) {

@@ -334,6 +334,51 @@ def _carregar_segmentos_e_centro(contrato_id: str) -> Tuple[List[Dict[str, Any]]
     return segs, centro
 
 
+def _placas_coleta_domiciliar(engine: Any, cid: str) -> Set[str]:
+    """Retorna o conjunto de placas pertencentes exclusivamente à Coleta Domiciliar na cidade."""
+    placas_dom: Set[str] = set()
+
+    def _add_placa(p: str) -> None:
+        raw = str(p or "").strip().upper()
+        if not raw:
+            return
+        placas_dom.add(raw)
+        clean = raw.replace("-", "").replace(" ", "")
+        placas_dom.add(clean)
+        if len(clean) == 7:
+            placas_dom.add(f"{clean[:3]}-{clean[3:]}")
+
+    try:
+        conn_v = db.get_connection()
+        try:
+            rows_v = conn_v.execute(
+                """
+                SELECT placa, operacoes_json, grupos_controle_json
+                FROM inlog_veiculos_tempo_real
+                WHERE contrato_id = ?
+                """,
+                (cid,),
+            ).fetchall()
+            for rv in rows_v:
+                meta = f"{rv['operacoes_json'] or ''} {rv['grupos_controle_json'] or ''}".upper()
+                if "DOMICILIAR" in meta:
+                    _add_placa(rv["placa"])
+        finally:
+            conn_v.close()
+    except Exception:
+        pass
+
+    if not placas_dom and engine is not None and getattr(engine, "inlog", None) is not None:
+        try:
+            veics_live = engine.inlog.get_veiculos_tempo_real(contrato_id=cid, operacao="DOMICILIAR") or []
+            for v in veics_live:
+                _add_placa(v.get("placa") or v.get("Placa") or "")
+        except Exception:
+            pass
+
+    return placas_dom
+
+
 def construir_raw_cidade(
     engine: Any,
     contrato_id: str,
@@ -409,7 +454,14 @@ def construir_raw_cidade(
 
     # 2. Lê detalhes dos dias em cache no banco em uma única conexão
     status_por_dia: Dict[str, Dict[int, Tuple[str, List[str]]]] = dict(detalhes_mem)
+    placas_domiciliar = _placas_coleta_domiciliar(engine, cid)
     placas_globais: Set[str] = set()
+
+    def _eh_veic_domiciliar(pl: str) -> bool:
+        if not placas_domiciliar:
+            return True
+        s = str(pl or "").strip().upper()
+        return s in placas_domiciliar or s.replace("-", "").replace(" ", "") in placas_domiciliar
 
     if audit_ids:
         conn_d = db.get_connection()
@@ -423,7 +475,7 @@ def construir_raw_cidade(
             for ar in aud_rows:
                 try:
                     for pl in json.loads(ar["placas_ativas_json"] or "[]"):
-                        if pl:
+                        if pl and _eh_veic_domiciliar(str(pl)):
                             placas_globais.add(str(pl))
                 except Exception:
                     pass
@@ -551,10 +603,11 @@ def construir_raw_cidade(
                     if coletado_gps:
                         dia_gps[tag] += ext_m
 
-                for v in veics_dia:
+                veics_dom_dia = [v for v in veics_dia if _eh_veic_domiciliar(v)]
+                for v in veics_dom_dia:
                     acc["vehicles"].add(v)
                     acc["passage_counts"][sid][v] += 1
-                if veics_dia:
+                if veics_dom_dia:
                     acc["passage_dates"][sid].append(dt_br)
 
         # Registra ponto na série diária se o dia possui auditoria (ou segmentos programados)
