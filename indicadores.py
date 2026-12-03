@@ -671,12 +671,13 @@ def calcular_linhas_dia_cidade(
         else:
             pct_apoio_soma = 0
 
-        if sem_veic_m > 0.0 and prev_m > 0.0:
-            pct_sem_veic: Optional[float] = _arred1(sem_veic_m / prev_m * 100.0)
-            metros_sem_veic_r: Optional[float] = _arred1(sem_veic_m)
+        sem_veic_total_m = sem_veic_m + man_m
+        if prev_m > 0.0:
+            pct_sem_veic: float = _arred1(sem_veic_total_m / prev_m * 100.0)
+            metros_sem_veic_r: float = _arred1(sem_veic_total_m)
         else:
-            pct_sem_veic = None
-            metros_sem_veic_r = None
+            pct_sem_veic = 0.0
+            metros_sem_veic_r = 0.0
 
         base_cols = [
             dt_ini,
