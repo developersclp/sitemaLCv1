@@ -3108,7 +3108,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             const kpiTxt = (document.getElementById('kpiCobertura')?.innerText || '').replace('%', '').replace(',', '.').trim();
             const pctNum = parseFloat(kpiTxt);
             const pctVal = !isNaN(pctNum) ? pctNum : Number(currentAudit?.resumo?.pct_cobertura || 0);
-            const pctStr = pctVal >= 99.95 ? 100 : Math.min(99, Math.round(pctVal));
+            const pctStr = Math.min(100, Math.round(pctVal));
             let texto;
             if (pctStr >= 100) {
                 texto = `${saudacao}\n\nSegue o Mapa de Execução da coleta do dia ${dataFmt}, com 100% de execução, conforme rastreamento do veículo.\n\n🎉Parabéns à equipe pelo excelente resultado e pelo cumprimento integral da operação!🎉`;
