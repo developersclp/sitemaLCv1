@@ -13,7 +13,7 @@
         cidade: 'cabo',
         data: '',
         mes: '',
-        abaAtiva: 'setores',   // 'setores' | 'semana' | 'caminhoes' | 'timeline' | 'ciclo' | 'insights'
+        abaAtiva: 'setores',   // 'setores' | 'semana' | 'jornada' | 'caminhoes' | 'timeline' | 'ciclo' | 'insights'
         ganttModo: 'caminhao', // 'caminhao' | 'setor'
         turnoFiltro: 'all',
         setorFiltro: 'all',
@@ -24,6 +24,8 @@
         expandSetor: {},
         expandSemana: {},
         somenteAlertasSemana: false,
+        expandJornada: {},
+        somenteAlertasJornada: false,
         expandCam: {},
         jobId: null,
         pollTimer: null,
@@ -602,7 +604,7 @@
             '</div>'
         ].join('');
 
-        if (!isMes && state.abaAtiva === 'semana') {
+        if (!isMes && (state.abaAtiva === 'semana' || state.abaAtiva === 'jornada')) {
             state.abaAtiva = 'setores';
         }
 
@@ -610,6 +612,7 @@
             '<div class="pt-tabs">',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'setores' ? 'active' : '') + '" data-tab="setores">🗺️ Relação de Setores & Caminhões</button>',
             (isMes ? '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'semana' ? 'active' : '') + '" data-tab="semana">📅 Tempo Médio × Dia da Semana</button>' : ''),
+            (isMes ? '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'jornada' ? 'active' : '') + '" data-tab="jornada">⏱️ Tempo de Jornada</button>' : ''),
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'caminhoes' ? 'active' : '') + '" data-tab="caminhoes">🚛 Frota & Jornada Completa</button>',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'timeline' ? 'active' : '') + '" data-tab="timeline">' + (isMes ? '📈 Evolução Diária do Mês' : '⏱️ Linha do Tempo Gantt 24h') + '</button>',
             '  <button type="button" class="pt-tab-btn ' + (state.abaAtiva === 'ciclo' ? 'active' : '') + '" data-tab="ciclo">⚖️ Garagem, Trajetos & Aterro</button>',
@@ -646,6 +649,7 @@
         if (!box || !state.dados) return;
         if (state.abaAtiva === 'setores') renderAbaSetores(box);
         else if (state.abaAtiva === 'semana') renderAbaSemana(box);
+        else if (state.abaAtiva === 'jornada') renderAbaJornada(box);
         else if (state.abaAtiva === 'caminhoes') renderAbaCaminhoes(box);
         else if (state.abaAtiva === 'timeline') renderAbaTimeline(box);
         else if (state.abaAtiva === 'ciclo') renderAbaCiclo(box);
@@ -874,6 +878,301 @@
                 var cod = tr.getAttribute('data-wk-setor');
                 state.expandSemana[cod] = !state.expandSemana[cod];
                 renderAbaSemana(box);
+            });
+        });
+
+        box.querySelectorAll('.pt-wk-day-pill[data-drill-data]').forEach(function (btn) {
+            btn.addEventListener('click', function (ev) {
+                ev.stopPropagation();
+                var d = btn.getAttribute('data-drill-data');
+                if (!d) return;
+                state.mesBackup = { mes: state.mes, dados: state.dados, jobId: state.jobId };
+                state.modo = 'dia';
+                state.data = d;
+                state.abaAtiva = 'timeline';
+                if ($('ptBtnVoltarMes')) $('ptBtnVoltarMes').style.display = 'inline-flex';
+                sincronizarControlesTopo();
+                carregarDados(false);
+            });
+        });
+    }
+
+    function renderAbaJornada(box) {
+        var LIM_PADRAO_S = 30000;   // 08h20 = 30.000s
+        var LIM_URGENCIA_S = 37200; // 10h20 = 37.200s
+        var setoresBase = filtrarSetores();
+        var nomesDias = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+        var nomesLongos = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+
+        function classificarJornada(segS) {
+            var v = Number(segS || 0);
+            if (v > LIM_URGENCIA_S) return 'urgencia';
+            if (v >= LIM_PADRAO_S) return 'hora_extra';
+            return 'padrao';
+        }
+
+        function janelaDia(cell) {
+            if (!cell) return 0;
+            if (cell.duracao_janela_media_s != null) return Number(cell.duracao_janela_media_s || 0);
+            var occs = cell.ocorrencias || [];
+            if (occs.length && occs[0].duracao_janela_s != null) {
+                return occs.reduce(function (a, o) { return a + Number(o.duracao_janela_s || 0); }, 0) / occs.length;
+            }
+            return Number(cell.tempo_medio_s || 0);
+        }
+
+        var temDomingo = setoresBase.some(function (s) {
+            return s.por_dia_semana && s.por_dia_semana['6'];
+        });
+        var diasCols = temDomingo ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+
+        var qtdUrgencia = 0;
+        var qtdHoraExtra = 0;
+        var somaPorDia = {};
+        var cntPorDia = {};
+        var topAlertas = [];
+
+        setoresBase.forEach(function (s) {
+            var pds = s.por_dia_semana || {};
+            diasCols.forEach(function (wi) {
+                var cell = pds[String(wi)];
+                if (!cell) return;
+                var janS = janelaDia(cell);
+                somaPorDia[wi] = (somaPorDia[wi] || 0) + janS;
+                cntPorDia[wi] = (cntPorDia[wi] || 0) + 1;
+                var stJ = classificarJornada(janS);
+                if (stJ === 'urgencia') {
+                    qtdUrgencia++;
+                    topAlertas.push({
+                        setor: s.codigo,
+                        dia: nomesDias[wi],
+                        janS: janS,
+                        excessoS: janS - LIM_PADRAO_S,
+                        st: stJ,
+                        ent: cell.hora_inicio_media_hhmm || '--:--',
+                        sai: cell.hora_fim_media_hhmm || '--:--'
+                    });
+                } else if (stJ === 'hora_extra') {
+                    qtdHoraExtra++;
+                    topAlertas.push({
+                        setor: s.codigo,
+                        dia: nomesDias[wi],
+                        janS: janS,
+                        excessoS: janS - LIM_PADRAO_S,
+                        st: stJ,
+                        ent: cell.hora_inicio_media_hhmm || '--:--',
+                        sai: cell.hora_fim_media_hhmm || '--:--'
+                    });
+                }
+            });
+        });
+
+        topAlertas.sort(function (a, b) { return b.janS - a.janS; });
+
+        var menorDia = null, maiorDia = null;
+        diasCols.forEach(function (wi) {
+            if (!cntPorDia[wi]) return;
+            var med = somaPorDia[wi] / cntPorDia[wi];
+            if (!menorDia || med < menorDia.med) menorDia = { idx: wi, med: med };
+            if (!maiorDia || med > maiorDia.med) maiorDia = { idx: wi, med: med };
+        });
+
+        var setoresExibidos = setoresBase;
+        if (state.somenteAlertasJornada) {
+            setoresExibidos = setoresBase.filter(function (s) {
+                var pds = s.por_dia_semana || {};
+                return diasCols.some(function (wi) {
+                    var c = pds[String(wi)];
+                    if (!c) return false;
+                    return classificarJornada(janelaDia(c)) !== 'padrao';
+                });
+            });
+        }
+
+        var statCardCls = qtdUrgencia > 0 ? 'pt-wk-stat-danger' : (qtdHoraExtra > 0 ? 'pt-wk-stat-warn' : 'pt-wk-stat-ok');
+        var summaryHtml = [
+            '<div class="pt-wk-summary">',
+            '  <div class="pt-wk-stat ' + statCardCls + '">',
+            '    <div class="pt-wk-stat-lbl">ALERTAS DE JORNADA (> 08h20 PADRÃO)</div>',
+            '    <div class="pt-wk-stat-val">' + qtdUrgencia + ' urgência(s) <span class="pt-wk-stat-sub">(> 10h20) · ' + qtdHoraExtra + ' hora extra (08h20 a 10h20)</span></div>',
+            '  </div>',
+            '  <div class="pt-wk-stat">',
+            '    <div class="pt-wk-stat-lbl">DIA DA SEMANA MAIS CURTO (JORNADA)</div>',
+            '    <div class="pt-wk-stat-val">' + (menorDia ? (nomesLongos[menorDia.idx] + ' · ' + fmtDur(menorDia.med)) : '--') + '</div>',
+            '  </div>',
+            '  <div class="pt-wk-stat">',
+            '    <div class="pt-wk-stat-lbl">DIA DA SEMANA MAIS LONGO (JORNADA)</div>',
+            '    <div class="pt-wk-stat-val">' + (maiorDia ? (nomesLongos[maiorDia.idx] + ' · ' + fmtDur(maiorDia.med)) : '--') + '</div>',
+            '  </div>',
+            '</div>'
+        ].join('');
+
+        var alertasBannerHtml = '';
+        if (topAlertas.length > 0) {
+            var chips = topAlertas.slice(0, 6).map(function (a) {
+                var rot = a.st === 'urgencia' ? '🚨 Urgência' : '⚠️ Hora Extra';
+                return '<span class="pt-wk-alert-chip" style="' + (a.st === 'hora_extra' ? 'border-color:#FCD34D;background:#FFFBEB;color:#92400E;' : '') + '"><strong>' + esc(a.setor) + '</strong> · ' + a.dia + ': ' + fmtDur(a.janS) + ' <em style="' + (a.st === 'hora_extra' ? 'color:#B45309;' : '') + '">(' + rot + ' +' + fmtDur(a.excessoS) + ')</em></span>';
+            }).join('');
+            alertasBannerHtml = '<div class="pt-wk-alerts-bar"><span class="pt-wk-alerts-title">⏱️ Principais jornadas acima de 08h20:</span>' + chips + '</div>';
+        }
+
+        var thDias = diasCols.map(function (wi) {
+            return '<th style="text-align:center;">' + nomesDias[wi] + '</th>';
+        }).join('');
+
+        var rowsHtml = setoresExibidos.map(function (s) {
+            var pds = s.por_dia_semana || {};
+            var exp = Boolean(state.expandJornada[s.codigo]);
+            var badgeTurno = s.turno === 'NOTURNO'
+                ? '<span class="pt-badge pt-badge-noturno">Noturno</span>'
+                : '<span class="pt-badge pt-badge-diurno">Diurno</span>';
+
+            var temUrgLinha = false;
+            var temExtraLinha = false;
+            var tdsDias = diasCols.map(function (wi) {
+                var cell = pds[String(wi)];
+                if (!cell) {
+                    return '<td class="pt-wk-cell pt-wk-empty">—</td>';
+                }
+                var janS = janelaDia(cell);
+                var stJ = classificarJornada(janS);
+                var excS = Math.max(0, janS - LIM_PADRAO_S);
+                var ent = cell.hora_inicio_media_hhmm || '--:--';
+                var sai = cell.hora_fim_media_hhmm || '--:--';
+                var cls = 'pt-wk-normal';
+                var tagHtml = '<span class="pt-wk-tag pt-wk-tag-norm">Padrão</span>';
+                if (stJ === 'urgencia') {
+                    cls = 'pt-wk-very-low';
+                    temUrgLinha = true;
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-vlow">+' + fmtDur(excS) + '</span>';
+                } else if (stJ === 'hora_extra') {
+                    cls = 'pt-wk-low';
+                    temExtraLinha = true;
+                    tagHtml = '<span class="pt-wk-tag pt-wk-tag-low">+' + fmtDur(excS) + '</span>';
+                }
+
+                var tooltip = nomesLongos[wi] + ' · Jornada média: ' + fmtDur(janS) +
+                    ' (' + ent + ' → ' + sai + ')' +
+                    '\nOcorrências: ' + cell.qtd_dias + 'x no mês' +
+                    (excS > 0 ? ('\nExcesso sobre 08h20: +' + fmtDur(excS)) : '\nDentro da jornada padrão (< 08h20)');
+
+                return '<td class="pt-wk-cell ' + cls + '" title="' + esc(tooltip) + '">' +
+                    '<div class="pt-wk-time">' + fmtDur(janS) + '</div>' +
+                    '<div style="font-size:0.62rem;color:#64748B;margin-top:1px;">' + esc(ent) + '→' + esc(sai) + '</div>' +
+                    '<div class="pt-wk-meta">' + tagHtml + ' <span class="pt-wk-cnt">' + cell.qtd_dias + 'x</span></div>' +
+                    '</td>';
+            }).join('');
+
+            var stMes = classificarJornada(s.duracao_janela_s);
+            var mesColor = stMes === 'urgencia' ? '#B91C1C' : (stMes === 'hora_extra' ? '#B45309' : '#0F766E');
+            var mesBg = stMes === 'urgencia' ? '#FEF2F2' : (stMes === 'hora_extra' ? '#FFFBEB' : '#F8FAFC');
+            var dotHtml = temUrgLinha
+                ? ' <span class="pt-wk-dot-alert" title="Possui dia(s) em urgência (> 10h20)">●</span>'
+                : (temExtraLinha ? ' <span style="color:#D97706;font-size:0.7rem;" title="Possui dia(s) em hora extra (08h20–10h20)">●</span>' : '');
+
+            var rowHtml = '<tr class="pt-row-main ' + (exp ? 'pt-row-expanded' : '') + '" data-jor-setor="' + esc(s.codigo) + '">' +
+                '<td><strong>' + (exp ? '▾ ' : '▸ ') + esc(s.codigo) + '</strong> ' + badgeTurno + dotHtml +
+                '<div style="font-size:0.66rem;color:#64748B;">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + ' dias · ' + esc(s.hora_inicio_hhmm || '--:--') + ' → ' + esc(s.hora_fim_hhmm || '--:--') + '</div></td>' +
+                '<td style="text-align:center;background:' + mesBg + ';"><strong style="color:' + mesColor + ';">' + fmtDur(s.duracao_janela_s) + '</strong><div style="font-size:0.64rem;color:#64748B;">média mês</div></td>' +
+                tdsDias +
+                '</tr>';
+
+            if (exp) {
+                var detCols = diasCols.map(function (wi) {
+                    var cell = pds[String(wi)];
+                    if (!cell || !cell.ocorrencias || !cell.ocorrencias.length) {
+                        return '<div class="pt-wk-det-col"><div class="pt-wk-det-head">' + nomesDias[wi] + '</div><div class="pt-wk-det-empty">Sem operação</div></div>';
+                    }
+                    var janMedW = janelaDia(cell);
+                    var items = cell.ocorrencias.map(function (o) {
+                        var oJanS = o.duracao_janela_s != null ? Number(o.duracao_janela_s || 0) : Number(o.tempo_s || 0);
+                        var oSt = classificarJornada(oJanS);
+                        var pillCls = oSt === 'urgencia' ? ' is-low' : (oSt === 'hora_extra' ? ' is-warn' : '');
+                        var hEnt = o.hora_inicio_hhmm || '--:--';
+                        var hSai = o.hora_fim_hhmm || '--:--';
+                        return '<button type="button" class="pt-wk-day-pill' + pillCls + '" data-drill-data="' + esc(o.data_iso) + '" title="Clique para abrir o dia ' + esc(o.data_fmt) + ' · Entrada ' + esc(hEnt) + ' → Saída ' + esc(hSai) + ' (' + esc(o.placa || 'sem placa') + ')">' +
+                            '<span>' + esc(o.data_fmt) + ' <small style="opacity:.78;">' + esc(hEnt) + '→' + esc(hSai) + '</small></span><strong>' + fmtDur(oJanS) + '</strong>' +
+                            '</button>';
+                    }).join('');
+                    return '<div class="pt-wk-det-col">' +
+                        '<div class="pt-wk-det-head">' + nomesDias[wi] + ' <span>(' + fmtDur(janMedW) + ')</span></div>' +
+                        '<div class="pt-wk-det-list">' + items + '</div>' +
+                        '</div>';
+                }).join('');
+
+                rowHtml += '<tr class="pt-expand-row"><td colspan="' + (diasCols.length + 2) + '">' +
+                    '<div style="font-size:0.73rem;font-weight:800;color:#0F766E;margin-bottom:8px;">⏱️ Jornadas individuais de ' + esc(s.codigo) + ' no mês — Entrada → Saída (clique em uma data para abrir o dia completo):</div>' +
+                    '<div class="pt-wk-det-grid">' + detCols + '</div>' +
+                    '</td></tr>';
+            }
+            return rowHtml;
+        }).join('');
+
+        var mediaGeralJornada = setoresBase.length
+            ? setoresBase.reduce(function (acc, s) { return acc + Number(s.duracao_janela_s || 0); }, 0) / setoresBase.length
+            : 0;
+        var tfootDias = diasCols.map(function (wi) {
+            if (!cntPorDia[wi]) return '<td style="text-align:center;color:#94A3B8;">—</td>';
+            var med = somaPorDia[wi] / cntPorDia[wi];
+            var stF = classificarJornada(med);
+            var corF = stF === 'urgencia' ? '#B91C1C' : (stF === 'hora_extra' ? '#B45309' : '#0F172A');
+            return '<td style="text-align:center;"><strong style="color:' + corF + ';">' + fmtDur(med) + '</strong><div style="font-size:0.64rem;color:#64748B;">' + cntPorDia[wi] + ' set.</div></td>';
+        }).join('');
+
+        var turnoBtnsHtml = [
+            '<button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'all' ? 'active' : '') + '" data-jor-turno="all">Todos</button>',
+            '<button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'DIURNO' ? 'active' : '') + '" data-jor-turno="DIURNO">☀️ Diurno</button>',
+            '<button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'NOTURNO' ? 'active' : '') + '" data-jor-turno="NOTURNO">🌙 Noturno</button>'
+        ].join('');
+
+        box.innerHTML = [
+            summaryHtml,
+            alertasBannerHtml,
+            '<div class="pt-panel">',
+            '  <div class="pt-panel-head">',
+            '    <div>',
+            '      <h3>Tempo de Jornada (Entrada → Saída) × Dia da Semana (' + setoresExibidos.length + ' setor(es))</h3>',
+            '      <div class="pt-wk-legend">',
+            '        <span><i class="pt-wk-sw pt-wk-normal"></i> Padrão (&lt; 08h20)</span>',
+            '        <span><i class="pt-wk-sw pt-wk-low"></i> Hora Extra (08h20 a 10h20)</span>',
+            '        <span><i class="pt-wk-sw pt-wk-very-low"></i> Urgência (&gt; 10h20)</span>',
+            '      </div>',
+            '    </div>',
+            '    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">',
+            '      ' + turnoBtnsHtml,
+            '      <button type="button" class="pt-btn-sm ' + (state.somenteAlertasJornada ? 'pt-btn-alert-on' : '') + '" id="ptBtnFiltroAlertasJornada">' + (state.somenteAlertasJornada ? '✓ Mostrando só ≥ 08h20' : '⚠️ Filtrar só Hora Extra / Urgência') + '</button>',
+            '    </div>',
+            '  </div>',
+            '  <div class="pt-table-wrap"><table class="pt-table pt-wk-table">',
+            '    <thead><tr><th>Setor</th><th style="text-align:center;">Média Mês</th>' + thDias + '</tr></thead>',
+            '    <tbody>' + (rowsHtml || '<tr><td colspan="' + (diasCols.length + 2) + '" style="text-align:center;color:#64748B;padding:24px;">Nenhum setor encontrado com os filtros atuais.</td></tr>') + '</tbody>',
+            (setoresBase.length ? '    <tfoot><tr class="pt-wk-foot"><td><strong>MÉDIA GERAL DE JORNADA</strong></td><td style="text-align:center;"><strong>' + fmtDur(mediaGeralJornada) + '</strong></td>' + tfootDias + '</tr></tfoot>' : ''),
+            '  </table></div>',
+            '</div>'
+        ].join('');
+
+        box.querySelectorAll('button[data-jor-turno]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var val = btn.getAttribute('data-jor-turno') || 'all';
+                state.turnoFiltro = val;
+                if ($('ptFiltroTurno')) $('ptFiltroTurno').value = val;
+                renderizarPainel();
+            });
+        });
+
+        var btnAlertaJ = $('ptBtnFiltroAlertasJornada');
+        if (btnAlertaJ) {
+            btnAlertaJ.addEventListener('click', function () {
+                state.somenteAlertasJornada = !state.somenteAlertasJornada;
+                renderAbaJornada(box);
+            });
+        }
+
+        box.querySelectorAll('tr[data-jor-setor]').forEach(function (tr) {
+            tr.addEventListener('click', function () {
+                var cod = tr.getAttribute('data-jor-setor');
+                state.expandJornada[cod] = !state.expandJornada[cod];
+                renderAbaJornada(box);
             });
         });
 

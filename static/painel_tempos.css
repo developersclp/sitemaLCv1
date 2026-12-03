@@ -672,6 +672,7 @@
     padding: 10px 12px;
 }
 .pt-wk-stat-danger { border-left-color: #DC2626; background: #FEF2F2; border-color: #FECACA; }
+.pt-wk-stat-warn { border-left-color: #D97706; background: #FFFBEB; border-color: #FDE68A; }
 .pt-wk-stat-ok { border-left-color: #16A34A; background: #F0FDF4; border-color: #BBF7D0; }
 .pt-wk-stat-lbl {
     font-size: 0.65rem;
@@ -833,6 +834,7 @@
     transition: all 0.12s;
 }
 .pt-wk-day-pill:hover { border-color: #0F766E; background: #F0FDFA; color: #0F766E; }
+.pt-wk-day-pill.is-warn { border-color: #FCD34D; background: #FFFBEB; color: #92400E; }
 .pt-wk-day-pill.is-low { border-color: #FCA5A5; background: #FEF2F2; color: #991B1B; }
 
 @media (max-width: 1100px) {

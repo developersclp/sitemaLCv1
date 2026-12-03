@@ -148,6 +148,28 @@ def _media_circular_horas_s(timestamps_s: List[float]) -> Optional[str]:
     return f"{hh:02d}:{mm:02d}"
 
 
+def _media_relogio_hhmm(hhmm_list: List[str]) -> Optional[str]:
+    """Calcula a média de horários reais (HH:MM) respeitando a virada da madrugada (<05h)."""
+    mins: List[int] = []
+    for raw in hhmm_list:
+        s = str(raw or "").strip()
+        if len(s) != 5 or s[2] != ":":
+            continue
+        try:
+            hh = int(s[:2])
+            mm = int(s[3:])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                mins.append(((hh + 24) if hh < 5 else hh) * 60 + mm)
+        except Exception:
+            continue
+    if not mins:
+        return None
+    med = int(round(sum(mins) / len(mins)))
+    hh_o = (med // 60) % 24
+    mm_o = med % 60
+    return f"{hh_o:02d}:{mm_o:02d}"
+
+
 def _sec_na_janela(dt: Optional[datetime], dt_ini_op: datetime) -> Optional[float]:
     if not dt:
         return None
@@ -3557,13 +3579,19 @@ def consolidar_painel_mes_cidade(
                     sa["inicios_s"].append(float(s["hora_inicio_s"]))
                 if s.get("hora_fim_s") is not None:
                     sa["fins_s"].append(float(s["hora_fim_s"]))
-                sa["janelas_s"].append(float(s.get("duracao_janela_s") or 0.0))
+                jan_dia_s = float(s.get("duracao_janela_s") or 0.0)
+                sa["janelas_s"].append(jan_dia_s)
                 ef_dia_s = float(s.get("tempo_efetivo_s") or 0.0)
                 sa["efetivos_s"].append(ef_dia_s)
                 sa["por_dia_semana"][wd_idx].append({
                     "data_iso": d_iso,
                     "data_fmt": dt_obj.strftime("%d/%m"),
                     "tempo_s": round(ef_dia_s, 1),
+                    "duracao_janela_s": round(jan_dia_s, 1),
+                    "hora_inicio_hhmm": s.get("hora_inicio_hhmm") or "--:--",
+                    "hora_fim_hhmm": s.get("hora_fim_hhmm") or "--:--",
+                    "hora_inicio_s": s.get("hora_inicio_s"),
+                    "hora_fim_s": s.get("hora_fim_s"),
                     "pct_cobertura": float(s.get("pct_cobertura") or 0.0),
                     "placa": s.get("placa_principal") or "",
                 })
@@ -3751,6 +3779,15 @@ def consolidar_painel_mes_cidade(
                 por_dia_sem_out[str(wd_i)] = None
                 continue
             med_wd_s = sum(o["tempo_s"] for o in occs) / len(occs)
+            med_jan_s = sum(float(o.get("duracao_janela_s") or 0.0) for o in occs) / len(occs)
+            inicios_hh = [str(o.get("hora_inicio_hhmm") or "") for o in occs]
+            fins_hh = [str(o.get("hora_fim_hhmm") or "") for o in occs]
+            if med_jan_s > 37200.0:
+                st_jornada = "urgencia"
+            elif med_jan_s >= 30000.0:
+                st_jornada = "hora_extra"
+            else:
+                st_jornada = "padrao"
             cob_wd = sum(o["pct_cobertura"] for o in occs) / len(occs)
             desvio_pct = round(((med_wd_s - media_ef_setor_s) / media_ef_setor_s) * 100.0, 1) if media_ef_setor_s > 60.0 else 0.0
             if desvio_pct <= -20.0:
@@ -3765,6 +3802,10 @@ def consolidar_painel_mes_cidade(
                 st_desvio = "normal"
             por_dia_sem_out[str(wd_i)] = {
                 "tempo_medio_s": round(med_wd_s, 1),
+                "duracao_janela_media_s": round(med_jan_s, 1),
+                "hora_inicio_media_hhmm": _media_relogio_hhmm(inicios_hh) or "--:--",
+                "hora_fim_media_hhmm": _media_relogio_hhmm(fins_hh) or "--:--",
+                "status_jornada": st_jornada,
                 "qtd_dias": len(occs),
                 "pct_cobertura_media": round(cob_wd, 1),
                 "desvio_pct": desvio_pct,
@@ -3772,6 +3813,7 @@ def consolidar_painel_mes_cidade(
                 "ocorrencias": occs,
             }
 
+        todos_occs_mes = [o for occs_w in sa.get("por_dia_semana", {}).values() for o in occs_w]
         setores_mes.append({
             "codigo": sc,
             "turno": sa["turno"],
@@ -3780,8 +3822,8 @@ def consolidar_painel_mes_cidade(
             "dias_previstos": sa["dias_previstos"],
             "dias_executados": sa["dias_executados"],
             "dias_concluidos": sa["dias_concluidos"],
-            "hora_inicio_hhmm": _media_circular_horas_s(sa["inicios_s"]) or "--:--",
-            "hora_fim_hhmm": _media_circular_horas_s(sa["fins_s"]) or "--:--",
+            "hora_inicio_hhmm": _media_relogio_hhmm([str(o.get("hora_inicio_hhmm") or "") for o in todos_occs_mes]) or _media_circular_horas_s(sa["inicios_s"]) or "--:--",
+            "hora_fim_hhmm": _media_relogio_hhmm([str(o.get("hora_fim_hhmm") or "") for o in todos_occs_mes]) or _media_circular_horas_s(sa["fins_s"]) or "--:--",
             "duracao_janela_s": round(sum(sa["janelas_s"]) / d_ex, 1) if sa["janelas_s"] else 0.0,
             "duracao_janela_min_s": round(min(sa["janelas_s"]), 1) if sa["janelas_s"] else 0.0,
             "duracao_janela_max_s": round(max(sa["janelas_s"]), 1) if sa["janelas_s"] else 0.0,
