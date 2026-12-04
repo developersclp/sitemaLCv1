@@ -737,6 +737,32 @@
     margin-right: 3px;
     border: 1px solid #CBD5E1;
 }
+.pt-btn-sm {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    border: 1px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #334155;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+.pt-btn-sm:hover {
+    background: #F1F5F9;
+    border-color: #94A3B8;
+    color: #0F172A;
+}
+.pt-btn-sm.active {
+    background: #0F766E;
+    border-color: #0F766E;
+    color: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(15, 118, 110, 0.25);
+}
 .pt-btn-alert-on {
     background: #DC2626 !important;
     color: #FFFFFF !important;

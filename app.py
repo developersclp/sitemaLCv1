@@ -1853,51 +1853,57 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- MODAL ADMINISTRATIVO (MENU PRINCIPAL): RECEBIMENTO E ANÁLISE DE SOLICITAÇÕES DE ROTAS -->
     <div class="modal-backdrop" id="modalAdminSolicitacoes" style="display:none;">
         <div class="modal-card modal-xl">
-            <div class="modal-header">
-                <div style="display:flex; align-items:center; gap:10px;">
-                    <div class="modal-icon-badge">📋</div>
-                    <div>
-                        <h3 class="modal-title">Central de Análise — Solicitações de Correção de Rotas</h3>
-                        <div style="font-size:0.74rem; color:#64748B;">PDFs e arquivos técnicos (.geojson) enviados pelas empresas pelo Link Compartilhado</div>
+            <div class="modal-header" style="flex-direction:column; align-items:stretch; gap:10px; padding:14px 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+                    <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                        <div class="modal-icon-badge" style="flex-shrink:0;">📋</div>
+                        <div style="min-width:0;">
+                            <h3 class="modal-title" style="margin:0;">Central de Análise — Solicitações de Correção de Rotas</h3>
+                            <div style="font-size:0.74rem; color:#64748B;">PDFs e arquivos técnicos (.geojson) enviados pelas empresas pelo Link Compartilhado</div>
+                        </div>
                     </div>
+                    <button type="button" class="modal-close-btn" id="btnFecharAdminSolicitacoes" title="Fechar">&times;</button>
                 </div>
-                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                    <select id="solFiltroCidade" class="cr-select" style="width:auto; padding:5px 8px; font-size:0.76rem;">
-                        <option value="all">Todas as Cidades</option>
-                        <option value="cabo">Cabo de Santo Agostinho</option>
-                        <option value="jaboatao">Jaboatão dos Guararapes</option>
-                        <option value="olinda">Olinda</option>
-                        <option value="paulista">Paulista</option>
-                        <option value="caruaru">Caruaru</option>
-                        <option value="cuiaba">Cuiabá</option>
-                        <option value="garanhuns">Garanhuns</option>
-                        <option value="pesqueira">Pesqueira</option>
-                        <option value="vitoria">Vitória de Santo Antão</option>
-                        <option value="canela">Canela</option>
-                        <option value="jequie">Jequié</option>
-                        <option value="novo hamburgo">Novo Hamburgo</option>
-                    </select>
-                    <select id="solFiltroStatus" class="cr-select" style="width:auto; padding:5px 8px; font-size:0.76rem;">
-                        <option value="ALL">Todos os Status</option>
-                        <option value="PENDENTE">⏳ Pendentes</option>
-                        <option value="EM_ANALISE">🔎 Em Análise</option>
-                        <option value="APROVADA">✅ Aprovadas</option>
-                        <option value="CONCLUIDA">🏁 Concluídas</option>
-                        <option value="REJEITADA">❌ Rejeitadas</option>
-                    </select>
-                    <button type="button" class="btn-outline" id="btnSolImportarPdf" title="Importar um PDF de solicitação recebido externamente">
-                        📤 Importar PDF
-                    </button>
-                    <input type="file" id="inputSolImportarPdf" accept=".pdf,application/pdf" style="display:none;" />
-                    <button type="button" class="btn-outline" id="btnSolExtrairGeoAvulso" title="Extrair apenas o .geojson técnico de um PDF local">
-                        🌍 Extrair .geojson
-                    </button>
-                    <input type="file" id="inputSolExtrairGeoAvulso" accept=".pdf,application/pdf" style="display:none;" />
-                    <button type="button" class="btn-locar" id="btnSolPublicarGpkgAvulso" title="Subir um arquivo .gpkg editado no QGIS, converter para Shapefile e publicar na Inlog">
-                        🚀 Subir .gpkg (Inlog)
-                    </button>
-                    <button type="button" class="btn-outline" id="btnSolAtualizarLista">🔄 Atualizar</button>
-                    <button type="button" class="btn-close-modal" id="btnFecharAdminSolicitacoes">✕</button>
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding-top:8px; border-top:1px solid #E2E8F0;">
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <select id="solFiltroCidade" class="cr-select" style="width:auto; min-width:170px; height:32px; padding:4px 10px; font-size:0.76rem; border-radius:7px;">
+                            <option value="all">Todas as Cidades</option>
+                            <option value="cabo">Cabo de Santo Agostinho</option>
+                            <option value="jaboatao">Jaboatão dos Guararapes</option>
+                            <option value="olinda">Olinda</option>
+                            <option value="paulista">Paulista</option>
+                            <option value="caruaru">Caruaru</option>
+                            <option value="cuiaba">Cuiabá</option>
+                            <option value="garanhuns">Garanhuns</option>
+                            <option value="pesqueira">Pesqueira</option>
+                            <option value="vitoria">Vitória de Santo Antão</option>
+                            <option value="canela">Canela</option>
+                            <option value="jequie">Jequié</option>
+                            <option value="novo hamburgo">Novo Hamburgo</option>
+                        </select>
+                        <select id="solFiltroStatus" class="cr-select" style="width:auto; min-width:145px; height:32px; padding:4px 10px; font-size:0.76rem; border-radius:7px;">
+                            <option value="ALL">Todos os Status</option>
+                            <option value="PENDENTE">⏳ Pendentes</option>
+                            <option value="EM_ANALISE">🔎 Em Análise</option>
+                            <option value="APROVADA">✅ Aprovadas</option>
+                            <option value="CONCLUIDA">🏁 Concluídas</option>
+                            <option value="REJEITADA">❌ Rejeitadas</option>
+                        </select>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <button type="button" class="btn-outline" id="btnSolImportarPdf" style="height:32px; padding:0 12px; font-size:0.76rem; white-space:nowrap;" title="Importar um PDF de solicitação recebido externamente">
+                            📤 Importar PDF
+                        </button>
+                        <input type="file" id="inputSolImportarPdf" accept=".pdf,application/pdf" style="display:none;" />
+                        <button type="button" class="btn-outline" id="btnSolExtrairGeoAvulso" style="height:32px; padding:0 12px; font-size:0.76rem; white-space:nowrap;" title="Extrair apenas o .geojson técnico de um PDF local">
+                            🌍 Extrair .geojson
+                        </button>
+                        <input type="file" id="inputSolExtrairGeoAvulso" accept=".pdf,application/pdf" style="display:none;" />
+                        <button type="button" class="btn-locar" id="btnSolPublicarGpkgAvulso" style="height:32px; padding:0 12px; font-size:0.76rem; white-space:nowrap;" title="Subir um arquivo .gpkg editado no QGIS, converter para Shapefile e publicar na Inlog">
+                            🚀 Subir .gpkg (Inlog)
+                        </button>
+                        <button type="button" class="btn-outline" id="btnSolAtualizarLista" style="height:32px; padding:0 12px; font-size:0.76rem; white-space:nowrap;">🔄 Atualizar</button>
+                    </div>
                 </div>
             </div>
             <div class="modal-body" style="padding:14px 18px; overflow:hidden;">

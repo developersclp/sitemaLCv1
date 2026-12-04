@@ -853,7 +853,10 @@
             '        <span><i class="pt-wk-sw pt-wk-high"></i> Muito acima (≥ +20%)</span>',
             '      </div>',
             '    </div>',
-            '    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">',
+            '    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">',
+            '      <button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'all' ? 'active' : '') + '" data-wk-turno="all">Todos</button>',
+            '      <button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'DIURNO' ? 'active' : '') + '" data-wk-turno="DIURNO">☀️ Diurno</button>',
+            '      <button type="button" class="pt-btn-sm ' + (state.turnoFiltro === 'NOTURNO' ? 'active' : '') + '" data-wk-turno="NOTURNO">🌙 Noturno</button>',
             '      <button type="button" class="pt-btn-sm ' + (state.somenteAlertasSemana ? 'pt-btn-alert-on' : '') + '" id="ptBtnFiltroAlertasSemana">' + (state.somenteAlertasSemana ? '✓ Mostrando só alertas' : '⚠️ Filtrar só setores com alerta') + '</button>',
             '    </div>',
             '  </div>',
@@ -864,6 +867,15 @@
             '  </table></div>',
             '</div>'
         ].join('');
+
+        box.querySelectorAll('button[data-wk-turno]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var val = btn.getAttribute('data-wk-turno') || 'all';
+                state.turnoFiltro = val;
+                if ($('ptFilterTurno')) $('ptFilterTurno').value = val;
+                renderizarConteudoAba();
+            });
+        });
 
         var btnAlerta = $('ptBtnFiltroAlertasSemana');
         if (btnAlerta) {
@@ -1155,8 +1167,8 @@
             btn.addEventListener('click', function () {
                 var val = btn.getAttribute('data-jor-turno') || 'all';
                 state.turnoFiltro = val;
-                if ($('ptFiltroTurno')) $('ptFiltroTurno').value = val;
-                renderizarPainel();
+                if ($('ptFilterTurno')) $('ptFilterTurno').value = val;
+                renderizarConteudoAba();
             });
         });
 
