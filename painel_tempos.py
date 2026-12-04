@@ -1306,7 +1306,20 @@ def _descobrir_zonas_cidade(
         a for a in ate_rd_raw
         if not any(_haversine_m(a["lat"], a["lon"], g["lat"], g["lon"]) <= 1200.0 for g in garagens)
     ]
-    tem_ate_rd_forte = len(ate_rd) > 0 and (any(a.get("placas", 0) >= 2 for a in ate_rd) or sum(a.get("ocorrencias", 0) for a in ate_rd) >= 2)
+    ate_rd_sobreposto = [
+        dict(a, sobreposto_garagem=True)
+        for a in ate_rd_raw
+        if any(_haversine_m(a["lat"], a["lon"], g["lat"], g["lon"]) <= 1200.0 for g in garagens)
+    ]
+    tem_ate_rd_fora = len(ate_rd) > 0 and (
+        any(a.get("placas", 0) >= 2 for a in ate_rd)
+        or sum(a.get("ocorrencias", 0) for a in ate_rd) >= 2
+    )
+    tem_ate_rd_sobreposto = (not tem_ate_rd_fora) and len(ate_rd_sobreposto) > 0 and (
+        any(a.get("placas", 0) >= 2 for a in ate_rd_sobreposto)
+        or sum(a.get("ocorrencias", 0) for a in ate_rd_sobreposto) >= 2
+    )
+    tem_ate_rd_forte = tem_ate_rd_fora or tem_ate_rd_sobreposto
 
     ate_gps: List[Dict[str, Any]] = []
     if not tem_ate_rd_forte:
@@ -1354,19 +1367,33 @@ def _descobrir_zonas_cidade(
         cands_aterro.append(cs)
 
     aterros: List[Dict[str, Any]] = []
-    for cand in cands_aterro:
-        if any(_haversine_m(cand["lat"], cand["lon"], g["lat"], g["lon"]) <= 1500.0 for g in garagens):
-            continue
-        if not any(_haversine_m(cand["lat"], cand["lon"], a["lat"], a["lon"]) <= 1100.0 for a in aterros):
-            aterros.append(cand)
-        if len(aterros) >= 4:
-            break
+    if tem_ate_rd_sobreposto:
+        # Cidades onde Garagem e Aterro ocupam o mesmo complexo físico (ex.: Paulista):
+        # mantém apenas o aterro oficial do RD marcado como sobreposto à garagem,
+        # evitando que paradas urbanas/oficinas sejam confundidas com aterros.
+        aterros = ate_rd_sobreposto[:2]
+    else:
+        for cand in cands_aterro:
+            if any(_haversine_m(cand["lat"], cand["lon"], g["lat"], g["lon"]) <= 1500.0 for g in garagens):
+                continue
+            if not any(_haversine_m(cand["lat"], cand["lon"], a["lat"], a["lon"]) <= 1100.0 for a in aterros):
+                aterros.append(cand)
+            if len(aterros) >= 4:
+                break
 
     if garagens or aterros:
         _salvar_geofences(
             contrato_id,
             [{"lat": g["lat"], "lon": g["lon"], "from_rd": bool(g.get("from_rd"))} for g in garagens],
-            [{"lat": a["lat"], "lon": a["lon"], "from_rd": bool(a.get("from_rd"))} for a in aterros],
+            [
+                {
+                    "lat": a["lat"],
+                    "lon": a["lon"],
+                    "from_rd": bool(a.get("from_rd")),
+                    "sobreposto_garagem": bool(a.get("sobreposto_garagem")),
+                }
+                for a in aterros
+            ],
         )
     return garagens, aterros
 
@@ -1480,6 +1507,21 @@ def _gerar_blocos_caminhao(
                 return sc_c
         return None
 
+    # Detecta se Garagem e Aterro ocupam o mesmo complexo físico (ex.: Paulista)
+    garagem_aterro_sobrepostos = bool(
+        any(a.get("sobreposto_garagem") for a in aterros)
+        or (
+            garagens
+            and aterros
+            and any(
+                _haversine_m(g["lat"], g["lon"], a["lat"], a["lon"])
+                <= (float(g.get("raio_m") or RAIO_GARAGEM_M) + RAIO_ATERRO_M)
+                for g in garagens
+                for a in aterros
+            )
+        )
+    )
+
     # Passo 1: Classifica cada segmento consecutivo [pts[i], pts[i+1]]
     segs_raw: List[Dict[str, Any]] = []
     ultimo_setor: Optional[str] = None
@@ -1521,12 +1563,19 @@ def _gerar_blocos_caminhao(
         )
         desc_hit = _in_descarga(dt_mid)
         no_ate = (desc_hit is not None) or (
-            vel_ref <= VEL_MAX_ATERRO_KMH
+            (not garagem_aterro_sobrepostos)
+            and vel_ref <= VEL_MAX_ATERRO_KMH
             and any(_haversine_m(lat_mid, lon_mid, a["lat"], a["lon"]) <= RAIO_ATERRO_M for a in aterros)
         )
 
         setor_escolhido: Optional[str] = None
-        if no_ate:
+        if desc_hit is not None:
+            kind = "ATERRO"
+        elif na_gar and garagem_aterro_sobrepostos:
+            # Quando Garagem e Aterro dividem o mesmo espaço (ex.: Paulista),
+            # permanência sem macro/ticket oficial de descarga pertence à Garagem.
+            kind = "GARAGEM"
+        elif no_ate:
             kind = "ATERRO"
         elif na_gar:
             kind = "GARAGEM"

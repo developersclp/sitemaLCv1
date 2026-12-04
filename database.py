@@ -896,6 +896,16 @@ def init_db():
                     "INSERT INTO engine_meta (chave, valor) VALUES ('fix_inlog_rascol_routing_v1', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+
+            # Migração única após correção de sobreposição Garagem x Aterro em Paulista
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'fix_paulista_garagem_aterro_v2'")
+            if cur.fetchone() is None:
+                cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = 'paulista'")
+                cur.execute("DELETE FROM cidades_geofences WHERE contrato_id = 'paulista'")
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('fix_paulista_garagem_aterro_v2', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 
