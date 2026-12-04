@@ -47,8 +47,8 @@ import numpy as np
 import pandas as pd
 import pyogrio
 import requests
-from shapely.geometry import LineString, MultiPolygon, Polygon
-from shapely.ops import unary_union
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon
+from shapely.ops import linemerge, unary_union
 from shapely.prepared import prep
 from shapely.strtree import STRtree
 from shapely.validation import make_valid
@@ -109,8 +109,9 @@ _SECTOR_CLUSTER_BUFFER_MAX = 400.0
 _SECTOR_CLUSTER_BUFFER_KNN = 5
 _SECTOR_MIN_ADAPTIVE_CLUSTER = 3
 _SECTOR_BUFFER_MARGIN = 15.0
-_SECTOR_SIMPLIFY_TOL = 2.0
-_SECTOR_BUFFER_RES = 8
+_SECTOR_DEADEND_EXT_M = 5.0
+_SECTOR_SIMPLIFY_TOL = 0.08
+_SECTOR_BUFFER_RES = 12
 _SECTOR_NAME_MAX_LEN = 250
 
 _SECTOR_WEEKDAY_MAP = {"SEG": 0, "TER": 1, "QUA": 2, "QUI": 3, "SEX": 4, "SAB": 5, "DOM": 6}
@@ -1230,8 +1231,99 @@ def _sector_ensure_polygon(geom: Any) -> Optional[Any]:
     return polys[0] if len(polys) == 1 else MultiPolygon(polys)
 
 
+def _sector_extrair_linhas(geom: Any) -> List[LineString]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom] if len(geom.coords) >= 2 else []
+    if isinstance(geom, MultiLineString):
+        return [g for g in geom.geoms if isinstance(g, LineString) and len(g.coords) >= 2]
+    out: List[LineString] = []
+    for g in getattr(geom, "geoms", []):
+        out.extend(_sector_extrair_linhas(g))
+    return out
+
+
+def _sector_estender_ponta(coords: List[Tuple[float, float]], no_inicio: bool, dist_m: float) -> List[Tuple[float, float]]:
+    if dist_m <= 0.0 or len(coords) < 2:
+        return coords
+    pts = list(coords)
+    if no_inicio:
+        x0, y0 = pts[0][0], pts[0][1]
+        for k in range(1, len(pts)):
+            dx = x0 - pts[k][0]
+            dy = y0 - pts[k][1]
+            norm = math.hypot(dx, dy)
+            if norm > 1e-6:
+                pts[0] = (x0 + (dx / norm) * dist_m, y0 + (dy / norm) * dist_m)
+                break
+    else:
+        x0, y0 = pts[-1][0], pts[-1][1]
+        for k in range(len(pts) - 2, -1, -1):
+            dx = x0 - pts[k][0]
+            dy = y0 - pts[k][1]
+            norm = math.hypot(dx, dy)
+            if norm > 1e-6:
+                pts[-1] = (x0 + (dx / norm) * dist_m, y0 + (dy / norm) * dist_m)
+                break
+    return pts
+
+
 def _sector_draw(cluster_geoms: List[Any], style: str) -> Optional[Any]:
-    buffered = [gm.buffer(_SECTOR_BUFFER_MARGIN, cap_style="round", join_style="round", resolution=_SECTOR_BUFFER_RES) for gm in cluster_geoms]
+    # 1. Funde segmentos conectados (unary_union cria nós em cruzamentos em T/X; linemerge une trechos contínuos)
+    try:
+        merged = linemerge(unary_union(cluster_geoms))
+        lines = _sector_extrair_linhas(merged)
+    except Exception:
+        lines = []
+        for gm in cluster_geoms:
+            lines.extend(_sector_extrair_linhas(gm))
+
+    if not lines:
+        return None
+
+    # 2. Conta grau de cada extremidade (quantização de 0.1m) para diferenciar pontas sem saída (grau 1) de junções (grau >= 2)
+    endpoint_counts: Dict[Tuple[int, int], int] = defaultdict(int)
+    endpoint_coords: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+    def _pt_key(pt: Tuple[float, float]) -> Tuple[int, int]:
+        return (int(round(pt[0] * 10.0)), int(round(pt[1] * 10.0)))
+
+    for ln in lines:
+        c0 = (float(ln.coords[0][0]), float(ln.coords[0][1]))
+        c1 = (float(ln.coords[-1][0]), float(ln.coords[-1][1]))
+        k0, k1 = _pt_key(c0), _pt_key(c1)
+        endpoint_counts[k0] += 1
+        endpoint_counts[k1] += 1
+        endpoint_coords[k0] = c0
+        endpoint_coords[k1] = c1
+
+    # 3. Estende pontas livres (ruas sem saída) em 5m e aplica buffer com corte reto (flat) + quinas arredondadas (round)
+    buffered: List[Any] = []
+    for ln in lines:
+        coords = [(float(p[0]), float(p[1])) for p in ln.coords]
+        k0 = _pt_key(coords[0])
+        k1 = _pt_key(coords[-1])
+        if endpoint_counts.get(k0, 0) == 1:
+            coords = _sector_estender_ponta(coords, no_inicio=True, dist_m=_SECTOR_DEADEND_EXT_M)
+        if endpoint_counts.get(k1, 0) == 1:
+            coords = _sector_estender_ponta(coords, no_inicio=False, dist_m=_SECTOR_DEADEND_EXT_M)
+        ln_ext = LineString(coords)
+        buffered.append(
+            ln_ext.buffer(
+                _SECTOR_BUFFER_MARGIN,
+                cap_style="flat",
+                join_style="round",
+                resolution=_SECTOR_BUFFER_RES,
+            )
+        )
+
+    # 4. Arredonda suavemente todos os nós de junção/esquina (grau >= 2) sem afetar as pontas sem saída (grau 1)
+    for key, cnt in endpoint_counts.items():
+        if cnt >= 2:
+            px, py = endpoint_coords[key]
+            buffered.append(Point(px, py).buffer(_SECTOR_BUFFER_MARGIN, resolution=_SECTOR_BUFFER_RES))
+
     base = _sector_ensure_polygon(unary_union(buffered))
     if base is None:
         return None
