@@ -879,6 +879,23 @@ def init_db():
                     "INSERT INTO engine_meta (chave, valor) VALUES ('rascol_jaboatao_malha_clean_v1', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+
+            # Migração única após correção do roteamento de placas compartilhadas Inlog x Rascol (ex.: LUS-3H59 em Olinda)
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'fix_inlog_rascol_routing_v1'")
+            if cur.fetchone() is None:
+                cur.execute(
+                    "DELETE FROM auditoria_detalhes WHERE auditoria_id IN (SELECT id FROM auditorias WHERE contrato_id = 'olinda' AND data_iso >= '2026-12-01')"
+                )
+                cur.execute("DELETE FROM auditorias WHERE contrato_id = 'olinda' AND data_iso >= '2026-12-01'")
+                cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = 'olinda' AND data_iso >= '2026-12-01'")
+                cur.execute(
+                    "DELETE FROM auditorias_periodo_cache WHERE chave LIKE ?",
+                    ("%olinda%",),
+                )
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('fix_inlog_rascol_routing_v1', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 

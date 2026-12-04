@@ -1565,8 +1565,15 @@ class InlogService:
         - Caso o banco esteja com disco cheio, retorna os pontos diretamente da memória.
         """
         cid_norm = identificar_contrato(contrato_id) or (contrato_id.lower().strip() if contrato_id else None)
-        if (cid_norm == "jaboatao" or self.rascol.eh_placa_rascol(placa)) and self.rascol.is_configured():
-            return self.rascol.get_historico_gps(placa, data_iso, force_refresh=force_refresh, ate_hora=ate_hora)
+        if cid_norm in ("todas", "all", ""):
+            cid_norm = None
+        if self.rascol.is_configured():
+            if cid_norm == "jaboatao":
+                return self.rascol.get_historico_gps(placa, data_iso, force_refresh=force_refresh, ate_hora=ate_hora)
+            if cid_norm is None and self.rascol.eh_placa_rascol(placa):
+                pts_r = self.rascol.get_historico_gps(placa, data_iso, force_refresh=force_refresh, ate_hora=ate_hora)
+                if pts_r:
+                    return pts_r
 
         placa_hifen = formatar_placa_hifen(placa)
         if not placa_hifen:
@@ -1702,8 +1709,15 @@ class InlogService:
         Filtra e consolida diretamente em memória para máxima performance e resiliência.
         """
         cid_norm = identificar_contrato(contrato_id) or (contrato_id.lower().strip() if contrato_id else None)
-        if (cid_norm == "jaboatao" or self.rascol.eh_placa_rascol(placa)) and self.rascol.is_configured():
-            return self.rascol.get_historico_gps_janela_operacional(placa, data_iso, force_refresh=force_refresh)
+        if cid_norm in ("todas", "all", ""):
+            cid_norm = None
+        if self.rascol.is_configured():
+            if cid_norm == "jaboatao":
+                return self.rascol.get_historico_gps_janela_operacional(placa, data_iso, force_refresh=force_refresh)
+            if cid_norm is None and self.rascol.eh_placa_rascol(placa):
+                pts_r = self.rascol.get_historico_gps_janela_operacional(placa, data_iso, force_refresh=force_refresh)
+                if pts_r:
+                    return pts_r
 
         placa_hifen = formatar_placa_hifen(placa)
         if not placa_hifen:
@@ -2040,8 +2054,13 @@ class InlogService:
 
         placa_hifen = formatar_placa_hifen(placa) if placa else None
 
-        if (cid_norm == "jaboatao" or (placa_hifen and self.rascol.eh_placa_rascol(placa_hifen))) and self.rascol.is_configured():
-            return self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh)
+        if self.rascol.is_configured():
+            if cid_norm == "jaboatao":
+                return self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh)
+            if cid_norm is None and placa_hifen and self.rascol.eh_placa_rascol(placa_hifen):
+                tel_r = self.rascol.get_telemetria(data_iso, placa=placa, force_refresh=force_refresh)
+                if tel_r:
+                    return tel_r
 
         if not self._inlog_api_configured():
             if cid_norm is None and self.rascol.is_configured():

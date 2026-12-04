@@ -1072,36 +1072,55 @@ class RascolService:
                     conn = None
                     try:
                         conn = db.get_connection()
+                        # Não sobrescreve veículos ativos de outras cidades (Inlog) com cadastro antigo/inativo da Rascol
+                        outras_ativas = {}
+                        try:
+                            for ro in conn.execute(
+                                "SELECT placa, data_hora_atualizacao FROM inlog_veiculos_tempo_real WHERE contrato_id != 'jaboatao'"
+                            ).fetchall():
+                                outras_ativas[str(ro["placa"] or "").upper()] = str(ro["data_hora_atualizacao"] or "")
+                        except Exception:
+                            outras_ativas = {}
+                        regs_filtrados = []
+                        for reg in regs_db:
+                            pl_k = str(reg[0] or "").upper()
+                            dt_rasc = str(reg[8] or "")
+                            if pl_k in outras_ativas:
+                                dt_inlog = outras_ativas[pl_k]
+                                if not dt_rasc or (dt_inlog and dt_rasc < dt_inlog):
+                                    continue
+                            regs_filtrados.append(reg)
                         with conn:
-                            conn.executemany(
-                                """
-                                INSERT INTO inlog_veiculos_tempo_real (
-                                    placa, identificador, tipo_veiculo, descricao_veiculo, matricula_motorista,
-                                    numero_serie_rastreador, status_conexao_avl, status_ignicao, data_hora_atualizacao,
-                                    velocidade, sensor1, sensor2, sensor3, latitude, longitude,
-                                    operacoes_json, grupos_controle_json, contrato_id, atualizado_em
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                                ON CONFLICT (placa) DO UPDATE SET
-                                    identificador = excluded.identificador,
-                                    tipo_veiculo = excluded.tipo_veiculo,
-                                    descricao_veiculo = excluded.descricao_veiculo,
-                                    numero_serie_rastreador = excluded.numero_serie_rastreador,
-                                    status_conexao_avl = excluded.status_conexao_avl,
-                                    status_ignicao = excluded.status_ignicao,
-                                    data_hora_atualizacao = excluded.data_hora_atualizacao,
-                                    velocidade = excluded.velocidade,
-                                    sensor1 = excluded.sensor1,
-                                    sensor2 = excluded.sensor2,
-                                    sensor3 = excluded.sensor3,
-                                    latitude = excluded.latitude,
-                                    longitude = excluded.longitude,
-                                    operacoes_json = excluded.operacoes_json,
-                                    grupos_controle_json = excluded.grupos_controle_json,
-                                    contrato_id = excluded.contrato_id,
-                                    atualizado_em = CURRENT_TIMESTAMP
-                                """,
-                                regs_db,
-                            )
+                            if regs_filtrados:
+                                conn.executemany(
+                                    """
+                                    INSERT INTO inlog_veiculos_tempo_real (
+                                        placa, identificador, tipo_veiculo, descricao_veiculo, matricula_motorista,
+                                        numero_serie_rastreador, status_conexao_avl, status_ignicao, data_hora_atualizacao,
+                                        velocidade, sensor1, sensor2, sensor3, latitude, longitude,
+                                        operacoes_json, grupos_controle_json, contrato_id, atualizado_em
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                                    ON CONFLICT (placa) DO UPDATE SET
+                                        identificador = excluded.identificador,
+                                        tipo_veiculo = excluded.tipo_veiculo,
+                                        descricao_veiculo = excluded.descricao_veiculo,
+                                        numero_serie_rastreador = excluded.numero_serie_rastreador,
+                                        status_conexao_avl = excluded.status_conexao_avl,
+                                        status_ignicao = excluded.status_ignicao,
+                                        data_hora_atualizacao = excluded.data_hora_atualizacao,
+                                        velocidade = excluded.velocidade,
+                                        sensor1 = excluded.sensor1,
+                                        sensor2 = excluded.sensor2,
+                                        sensor3 = excluded.sensor3,
+                                        latitude = excluded.latitude,
+                                        longitude = excluded.longitude,
+                                        operacoes_json = excluded.operacoes_json,
+                                        grupos_controle_json = excluded.grupos_controle_json,
+                                        contrato_id = excluded.contrato_id,
+                                        atualizado_em = CURRENT_TIMESTAMP
+                                    """,
+                                    regs_filtrados,
+                                )
                     except Exception:
                         pass
                     finally:
