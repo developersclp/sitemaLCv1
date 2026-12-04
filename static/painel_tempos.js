@@ -1163,7 +1163,7 @@
         return lista;
     }
 
-    async function carregarMesCidadeParaPdf(cid, mesISO, cancelRef) {
+    async function carregarMesCidadeParaPdf(cid, mesISO, cancelRef, onProgress) {
         // Reaproveita state.dados se já estiver carregado para a mesma cidade e mesmo mês
         if (state.dados && state.dados.resumo && state.dados.resumo.modo === 'mes') {
             var cidCur = state.dados.resumo.contrato_id || state.cidade;
@@ -1187,7 +1187,7 @@
         if (!res || !res.sucesso) {
             throw new Error((res && res.erro) || 'Falha ao iniciar processamento');
         }
-        if (res.concluido_imediato && res.resultado) {
+        if ((res.concluido_imediato || res.status === 'done') && res.resultado) {
             return res.resultado;
         }
         var jobId = res.job_id;
@@ -1197,8 +1197,9 @@
             var stResp = await fetch('/api/painel-tempos/status?job_id=' + encodeURIComponent(jobId));
             var st = await stResp.json();
             if (!st || !st.sucesso) throw new Error((st && st.erro) || 'Erro no status');
-            if (st.status === 'erro') throw new Error(st.erro || 'Erro ao consolidar mês');
-            if (st.status === 'concluido' && st.resultado) return st.resultado;
+            if (st.status === 'error' || st.status === 'erro') throw new Error(st.erro || 'Erro ao consolidar mês');
+            if ((st.status === 'done' || st.status === 'concluido') && st.resultado) return st.resultado;
+            if (typeof onProgress === 'function') onProgress(st);
         }
         throw new Error('Cancelado');
     }
@@ -1345,7 +1346,13 @@
                     var cidObj = cidades[myIdx];
                     setCityStatus(cidObj.id, 'is-loading', '⏳ Carregando...');
                     try {
-                        var dadosCid = await carregarMesCidadeParaPdf(cidObj.id, mesSel, cancelRef);
+                        var dadosCid = await carregarMesCidadeParaPdf(cidObj.id, mesSel, cancelRef, function (st) {
+                            var ec = Number(st.etapas_concluidas || 0);
+                            var et = Number(st.etapas_total || 0);
+                            if (et > 0) {
+                                setCityStatus(cidObj.id, 'is-loading', '⏳ ' + ec + '/' + et + ' dias');
+                            }
+                        });
                         if (cancelRef.cancelled) return;
                         var qtdSet = (dadosCid && dadosCid.setores ? dadosCid.setores.length : 0);
                         resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: dadosCid, erro: null };
