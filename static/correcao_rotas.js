@@ -2755,11 +2755,22 @@
             '<div class="sol-gpkg-drop">' +
             '<div style="flex:1;min-width:200px;">' +
             '<div style="font-size:0.78rem;font-weight:700;color:#0F172A;" id="solGpkgFileLabel">Nenhum arquivo .gpkg selecionado</div>' +
-            '<div style="font-size:0.71rem;color:#64748B;">Selecione o arquivo .gpkg atualizado no QGIS (ex.: SCPN 19.gpkg)</div>' +
+            '<div style="font-size:0.71rem;color:#64748B;">Selecione um ou vários arquivos .gpkg atualizados no QGIS (ex.: SCPN 19.gpkg, SCPD 12.gpkg)</div>' +
             '</div>' +
-            '<button type="button" class="cr-btn-sec" id="btnSolEscolherGpkg" style="border-color:#16A34A;color:#065F46;font-weight:700;">📂 Selecionar .gpkg</button>' +
-            '<input type="file" id="inputSolGpkgFile" accept=".gpkg" style="display:none;" />' +
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">' +
+            '<button type="button" class="cr-btn-sec" id="btnSolEscolherGpkg" style="border-color:#16A34A;color:#065F46;font-weight:700;">📂 Selecionar .gpkg (1 ou vários)</button>' +
+            '<button type="button" class="cr-btn-sec" id="btnSolLimparGpkgs" style="display:none;border-color:#CBD5E1;color:#64748B;font-size:0.73rem;">🗑️ Limpar</button>' +
             '</div>' +
+            '<input type="file" id="inputSolGpkgFile" accept=".gpkg" multiple style="display:none;" />' +
+            '</div>' +
+            '<div id="solGpkgQueueWrap" class="sol-gpkg-queue" style="display:none;">' +
+            '<div class="sol-gpkg-queue-head">' +
+            '<span id="solGpkgQueueTitle">Arquivos na fila (0) — clique em cada arquivo para configurar individualmente:</span>' +
+            '<span style="font-size:0.68rem;color:#047857;">Cada arquivo mantém cidade, setor, descrição e opções próprias</span>' +
+            '</div>' +
+            '<div class="sol-gpkg-queue-list" id="solGpkgQueueList"></div>' +
+            '</div>' +
+            '<div id="solGpkgEditBanner" class="sol-gpkg-edit-banner" style="display:none;"></div>' +
             '<div class="sol-gpkg-grid">' +
             '<div class="sol-gpkg-field">' +
             '<label for="solGpkgCidadeSelect">Cidade / Perfil Inlog</label>' +
@@ -2835,56 +2846,47 @@
         var setorSelect = $('solGpkgSetorSelect');
         var inpFile = $('inputSolGpkgFile');
         var btnFile = $('btnSolEscolherGpkg');
+        var btnLimpar = $('btnSolLimparGpkgs');
+        var queueWrap = $('solGpkgQueueWrap');
+        var queueList = $('solGpkgQueueList');
+        var queueTitle = $('solGpkgQueueTitle');
+        var editBanner = $('solGpkgEditBanner');
 
-        function atualizarMetadadosSetorInlog(cid, codSetor) {
-            if (!cid || !codSetor) return;
-            fetch('/api/correcao-rotas/metadados-setor-inlog?cidade=' + encodeURIComponent(cid) + '&setor=' + encodeURIComponent(codSetor))
-                .then(function (r) { return r.json(); })
-                .then(function (j) {
-                    if (!j || !j.sucesso || !j.meta) return;
-                    if ($('solGpkgSetorInlog')) $('solGpkgSetorInlog').value = j.meta.descricao_inlog || '';
-                    if ($('solGpkgMacroInlog')) $('solGpkgMacroInlog').value = j.meta.macro_setor || '';
-                })
-                .catch(function () {});
-        }
+        // Estado da fila de múltiplos arquivos .gpkg com configuração individual
+        var gpkgItems = [];
+        var activeIdx = -1;
+        var setoresCachePorCidade = {};
+        var cidadesLabelMap = {};
+        CIDADES_INLOG_OPCOES.forEach(function (c) { cidadesLabelMap[c[0]] = c[1]; });
+        var executandoFila = false;
 
-        function carregarSetoresDaCidade(cid, setorPreferido) {
-            if (!setorSelect) return;
-            setorSelect.innerHTML = '<option value="">Carregando setores...</option>';
-            fetch('/api/correcao-rotas/setores-contrato?cidade=' + encodeURIComponent(cid))
+        function obterSetoresCidadeCached(cid) {
+            if (setoresCachePorCidade[cid]) return Promise.resolve(setoresCachePorCidade[cid]);
+            return fetch('/api/correcao-rotas/setores-contrato?cidade=' + encodeURIComponent(cid))
                 .then(function (r) { return r.json(); })
                 .then(function (j) {
                     var lista = (j && j.sucesso && Array.isArray(j.setores)) ? j.setores : [];
                     var codigosSet = {};
                     var opts = [];
-                    (setoresDaSolic || []).forEach(function (cs) {
-                        if (cs && !codigosSet[cs]) { codigosSet[cs] = 1; opts.push({ codigo: cs, agenda: 'Solicitação' }); }
-                    });
+                    if (cid === contratoId) {
+                        (setoresDaSolic || []).forEach(function (cs) {
+                            if (cs && !codigosSet[cs]) { codigosSet[cs] = 1; opts.push({ codigo: cs, agenda: 'Solicitação' }); }
+                        });
+                    }
                     lista.forEach(function (it) {
                         if (it && it.codigo && !codigosSet[it.codigo]) { codigosSet[it.codigo] = 1; opts.push(it); }
                     });
-                    if (!opts.length) {
-                        setorSelect.innerHTML = '<option value="">Nenhum setor encontrado</option>';
-                        return;
-                    }
-                    setorSelect.innerHTML = opts.map(function (it) {
-                        var extra = it.agenda ? ' · ' + it.agenda : '';
-                        return '<option value="' + esc(it.codigo) + '">' + esc(it.codigo + extra) + '</option>';
-                    }).join('');
-                    var alvo = setorPreferido && codigosSet[setorPreferido] ? setorPreferido : opts[0].codigo;
-                    setorSelect.value = alvo;
-                    atualizarMetadadosSetorInlog(cid, alvo);
+                    setoresCachePorCidade[cid] = opts;
+                    return opts;
                 })
-                .catch(function () {
-                    setorSelect.innerHTML = '<option value="">Erro ao listar setores</option>';
-                });
+                .catch(function () { return []; });
         }
 
-        function tentarDetectarSetorPeloNomeArquivo(nomeArq) {
-            if (!nomeArq || !setorSelect) return;
+        function detectarSetorEmOpcoes(nomeArq, opts) {
+            if (!nomeArq || !opts || !opts.length) return '';
             var normNome = String(nomeArq).toUpperCase().replace(/\.GPKG$/i, '').replace(/\(\d+\)/g, ' ').replace(/\s+/g, ' ').trim();
-            var opcoes = Array.prototype.map.call(setorSelect.options, function (o) { return o.value; }).filter(Boolean);
-            var melhor = null;
+            var opcoes = opts.map(function (o) { return o.codigo; }).filter(Boolean);
+            var melhor = '';
             opcoes.forEach(function (cod) {
                 var cu = cod.toUpperCase();
                 if (normNome.indexOf(cu) >= 0) {
@@ -2901,102 +2903,383 @@
                     });
                 }
             }
-            if (melhor) {
-                setorSelect.value = melhor;
-                atualizarMetadadosSetorInlog(cidSelect.value, melhor);
-                crToast('Setor "' + melhor + '" detectado pelo nome do arquivo!');
+            return melhor;
+        }
+
+        function buscarMetadadosSetor(cid, codSetor) {
+            if (!cid || !codSetor) return Promise.resolve(null);
+            return fetch('/api/correcao-rotas/metadados-setor-inlog?cidade=' + encodeURIComponent(cid) + '&setor=' + encodeURIComponent(codSetor))
+                .then(function (r) { return r.json(); })
+                .then(function (j) { return (j && j.sucesso && j.meta) ? j.meta : null; })
+                .catch(function () { return null; });
+        }
+
+        function popularSelectSetores(opts, valorSelecionado) {
+            if (!setorSelect) return;
+            if (!opts || !opts.length) {
+                setorSelect.innerHTML = '<option value="">Nenhum setor encontrado</option>';
+                return;
             }
+            setorSelect.innerHTML = opts.map(function (it) {
+                var extra = it.agenda ? ' · ' + it.agenda : '';
+                return '<option value="' + esc(it.codigo) + '">' + esc(it.codigo + extra) + '</option>';
+            }).join('');
+            var existe = opts.some(function (it) { return it.codigo === valorSelecionado; });
+            setorSelect.value = existe ? valorSelecionado : opts[0].codigo;
+        }
+
+        function atualizarMetadadosSetorInlog(cid, codSetor, targetItem) {
+            if (!cid || !codSetor) return;
+            buscarMetadadosSetor(cid, codSetor).then(function (meta) {
+                if (!meta) return;
+                if (targetItem) {
+                    targetItem.setor_descricao_inlog = meta.descricao_inlog || '';
+                    targetItem.macro_setor = meta.macro_setor || '';
+                    if (gpkgItems[activeIdx] === targetItem) {
+                        if ($('solGpkgSetorInlog')) $('solGpkgSetorInlog').value = targetItem.setor_descricao_inlog;
+                        if ($('solGpkgMacroInlog')) $('solGpkgMacroInlog').value = targetItem.macro_setor;
+                    }
+                    renderizarFilaGpkg();
+                } else {
+                    if ($('solGpkgSetorInlog')) $('solGpkgSetorInlog').value = meta.descricao_inlog || '';
+                    if ($('solGpkgMacroInlog')) $('solGpkgMacroInlog').value = meta.macro_setor || '';
+                }
+            });
+        }
+
+        function atualizarLabelsBotoes() {
+            var n = gpkgItems.length;
+            if ($('solGpkgFileLabel')) {
+                if (n === 0) {
+                    $('solGpkgFileLabel').textContent = 'Nenhum arquivo .gpkg selecionado';
+                } else if (n === 1) {
+                    var f0 = gpkgItems[0].file;
+                    $('solGpkgFileLabel').textContent = '✅ ' + f0.name + ' (' + Math.round(f0.size / 1024) + ' KB)';
+                } else {
+                    var totKb = Math.round(gpkgItems.reduce(function (a, it) { return a + it.file.size; }, 0) / 1024);
+                    $('solGpkgFileLabel').textContent = '✅ ' + n + ' arquivos .gpkg na fila (' + totKb + ' KB no total)';
+                }
+            }
+            if (btnFile) {
+                btnFile.textContent = n > 0 ? '➕ Adicionar mais .gpkg' : '📂 Selecionar .gpkg (1 ou vários)';
+            }
+            if (btnLimpar) {
+                btnLimpar.style.display = n > 0 ? 'inline-flex' : 'none';
+            }
+            if (!executandoFila) {
+                var suf = n > 1 ? (' (' + n + ' arquivos)') : '';
+                if ($('btnSolConverterShpZip')) $('btnSolConverterShpZip').textContent = '📦 Baixar Shape Rota (.zip)' + suf;
+                if ($('btnSolConverterSetorZip')) $('btnSolConverterSetorZip').textContent = '🗺️ Baixar Shape Setor (.zip)' + suf;
+                if ($('btnSolPublicarInlog')) $('btnSolPublicarInlog').textContent = '🚀 Converter, Atualizar Sistema e Publicar na Inlog' + suf;
+            }
+        }
+
+        function renderizarFilaGpkg() {
+            atualizarLabelsBotoes();
+            if (!queueWrap || !queueList) return;
+            if (!gpkgItems.length) {
+                queueWrap.style.display = 'none';
+                if (editBanner) editBanner.style.display = 'none';
+                return;
+            }
+            queueWrap.style.display = 'flex';
+            if (queueTitle) {
+                queueTitle.textContent = 'Arquivos na fila (' + gpkgItems.length + ') — clique em cada arquivo para configurar individualmente:';
+            }
+            queueList.innerHTML = gpkgItems.map(function (it, idx) {
+                var ic = it.status === 'ok' ? '✅' : (it.status === 'erro' ? '❌' : (it.status === 'rodando' ? '🔄' : '📄'));
+                var cls = 'sol-gpkg-qitem' + (idx === activeIdx ? ' ativo' : '') + (it.status ? (' ' + it.status) : '');
+                var cidLbl = cidadesLabelMap[it.contrato_id] || it.contrato_id;
+                var subTxt = cidLbl + ' · ' + (it.setor_codigo || 'Selecionar setor');
+                return '<div class="' + cls + '" data-qidx="' + idx + '" title="' + esc(it.file.name + ' — ' + subTxt) + '">' +
+                    '<span>' + ic + '</span>' +
+                    '<div class="sol-gpkg-qitem-info">' +
+                    '<span class="sol-gpkg-qitem-name">' + esc(it.file.name) + '</span>' +
+                    '<span class="sol-gpkg-qitem-sub">' + esc(subTxt) + '</span>' +
+                    '</div>' +
+                    '<button type="button" class="sol-gpkg-qitem-rm" data-qrm="' + idx + '" title="Remover da fila">✕</button>' +
+                    '</div>';
+            }).join('');
+
+            if (editBanner) {
+                var cur = gpkgItems[activeIdx];
+                if (cur && gpkgItems.length > 1) {
+                    editBanner.style.display = 'flex';
+                    editBanner.innerHTML = '<span>✏️ Configurando arquivo ' + (activeIdx + 1) + ' de ' + gpkgItems.length + ': <u>' + esc(cur.file.name) + '</u></span>' +
+                        '<span style="font-size:0.68rem;font-weight:600;color:#047857;">Alterações abaixo salvam automaticamente neste arquivo</span>';
+                } else {
+                    editBanner.style.display = 'none';
+                }
+            }
+
+            queueList.querySelectorAll('.sol-gpkg-qitem').forEach(function (el) {
+                el.addEventListener('click', function () {
+                    if (executandoFila) return;
+                    var idx = parseInt(el.getAttribute('data-qidx'), 10);
+                    if (!isNaN(idx) && gpkgItems[idx]) selecionarItemAtivo(idx);
+                });
+            });
+            queueList.querySelectorAll('.sol-gpkg-qitem-rm').forEach(function (btnRm) {
+                btnRm.addEventListener('click', function (ev) {
+                    ev.stopPropagation();
+                    if (executandoFila) return;
+                    var idx = parseInt(btnRm.getAttribute('data-qrm'), 10);
+                    if (isNaN(idx)) return;
+                    gpkgItems.splice(idx, 1);
+                    if (!gpkgItems.length) {
+                        activeIdx = -1;
+                        _gpkgFileAtual = null;
+                        renderizarFilaGpkg();
+                    } else {
+                        var nextIdx = Math.min(activeIdx, gpkgItems.length - 1);
+                        if (nextIdx < 0) nextIdx = 0;
+                        selecionarItemAtivo(nextIdx);
+                    }
+                });
+            });
+        }
+
+        function salvarFormularioNoItemAtivo() {
+            if (activeIdx < 0 || !gpkgItems[activeIdx]) return;
+            var it = gpkgItems[activeIdx];
+            if (cidSelect) it.contrato_id = cidSelect.value || it.contrato_id;
+            if (setorSelect) it.setor_codigo = setorSelect.value || it.setor_codigo;
+            if ($('solGpkgSetorInlog')) it.setor_descricao_inlog = $('solGpkgSetorInlog').value.trim();
+            if ($('solGpkgMacroInlog')) it.macro_setor = $('solGpkgMacroInlog').value.trim();
+            if ($('solGpkgRotaNome')) it.rota_nome = $('solGpkgRotaNome').value.trim() || 'ROTA SUB';
+            if ($('solGpkgApelido')) it.apelido_rota = $('solGpkgApelido').value.trim() || 'ROTA SUB';
+            if ($('solGpkgChkAtualizarSetorGis')) it.atualizar_setor_gis = $('solGpkgChkAtualizarSetorGis').checked;
+            if ($('solGpkgChkAtualizarLocal')) it.atualizar_local = $('solGpkgChkAtualizarLocal').checked;
+            if ($('solGpkgChkPublicarInlog')) it.publicar_inlog = $('solGpkgChkPublicarInlog').checked;
+        }
+
+        function selecionarItemAtivo(idx) {
+            if (idx < 0 || idx >= gpkgItems.length) return;
+            activeIdx = idx;
+            var it = gpkgItems[idx];
+            _gpkgFileAtual = it.file;
+
+            if (cidSelect) cidSelect.value = it.contrato_id;
+            if ($('solGpkgSetorInlog')) $('solGpkgSetorInlog').value = it.setor_descricao_inlog || '';
+            if ($('solGpkgMacroInlog')) $('solGpkgMacroInlog').value = it.macro_setor || '';
+            if ($('solGpkgRotaNome')) $('solGpkgRotaNome').value = it.rota_nome || 'ROTA SUB';
+            if ($('solGpkgApelido')) $('solGpkgApelido').value = it.apelido_rota || 'ROTA SUB';
+            if ($('solGpkgChkAtualizarSetorGis')) $('solGpkgChkAtualizarSetorGis').checked = !!it.atualizar_setor_gis;
+            if ($('solGpkgChkAtualizarLocal')) $('solGpkgChkAtualizarLocal').checked = !!it.atualizar_local;
+            if ($('solGpkgChkPublicarInlog')) $('solGpkgChkPublicarInlog').checked = !!it.publicar_inlog;
+
+            renderizarFilaGpkg();
+            obterSetoresCidadeCached(it.contrato_id).then(function (opts) {
+                if (gpkgItems[activeIdx] !== it) return;
+                popularSelectSetores(opts, it.setor_codigo);
+                if (!it.setor_codigo && setorSelect && setorSelect.value) {
+                    it.setor_codigo = setorSelect.value;
+                    atualizarMetadadosSetorInlog(it.contrato_id, it.setor_codigo, it);
+                }
+            });
+        }
+
+        function carregarSetoresDaCidade(cid, setorPreferido) {
+            if (!setorSelect) return;
+            setorSelect.innerHTML = '<option value="">Carregando setores...</option>';
+            obterSetoresCidadeCached(cid).then(function (opts) {
+                popularSelectSetores(opts, setorPreferido);
+                var alvo = setorSelect.value || '';
+                if (activeIdx >= 0 && gpkgItems[activeIdx]) {
+                    gpkgItems[activeIdx].contrato_id = cid;
+                    gpkgItems[activeIdx].setor_codigo = alvo;
+                    atualizarMetadadosSetorInlog(cid, alvo, gpkgItems[activeIdx]);
+                } else if (alvo) {
+                    atualizarMetadadosSetorInlog(cid, alvo, null);
+                }
+            });
+        }
+
+        function adicionarArquivosGpkg(fileList) {
+            var files = Array.prototype.slice.call(fileList || []).filter(function (f) {
+                return f && /\.gpkg$/i.test(f.name || '');
+            });
+            if (!files.length) return;
+            var cidPadrao = (cidSelect && cidSelect.value) || contratoId;
+            var chkGis = $('solGpkgChkAtualizarSetorGis') ? $('solGpkgChkAtualizarSetorGis').checked : true;
+            var chkLoc = $('solGpkgChkAtualizarLocal') ? $('solGpkgChkAtualizarLocal').checked : true;
+            var chkInl = $('solGpkgChkPublicarInlog') ? $('solGpkgChkPublicarInlog').checked : true;
+            var rotaPad = ($('solGpkgRotaNome') && $('solGpkgRotaNome').value.trim()) || 'ROTA SUB';
+            var apelPad = ($('solGpkgApelido') && $('solGpkgApelido').value.trim()) || 'ROTA SUB';
+
+            obterSetoresCidadeCached(cidPadrao).then(function (opts) {
+                var primeiroNovoIdx = -1;
+                var detectados = 0;
+                files.forEach(function (f) {
+                    var setorDet = detectarSetorEmOpcoes(f.name, opts);
+                    if (setorDet) detectados++;
+                    var setorUso = setorDet || (gpkgItems.length === 0 && setorSelect && setorSelect.value ? setorSelect.value : (opts[0] ? opts[0].codigo : ''));
+                    var novoItem = {
+                        file: f,
+                        contrato_id: cidPadrao,
+                        setor_codigo: setorUso,
+                        setor_descricao_inlog: '',
+                        macro_setor: '',
+                        rota_nome: rotaPad,
+                        apelido_rota: apelPad,
+                        atualizar_setor_gis: chkGis,
+                        atualizar_local: chkLoc,
+                        publicar_inlog: chkInl,
+                        sol_id: solId || '',
+                        status: ''
+                    };
+                    gpkgItems.push(novoItem);
+                    if (primeiroNovoIdx < 0) primeiroNovoIdx = gpkgItems.length - 1;
+                    if (setorUso) {
+                        atualizarMetadadosSetorInlog(cidPadrao, setorUso, novoItem);
+                    }
+                });
+                if (primeiroNovoIdx >= 0) {
+                    selecionarItemAtivo(primeiroNovoIdx);
+                }
+                if (files.length > 1) {
+                    crToast(files.length + ' arquivos .gpkg adicionados (' + detectados + ' setor(es) detectado(s) automaticamente)!');
+                } else if (detectados === 1) {
+                    crToast('Setor "' + gpkgItems[primeiroNovoIdx].setor_codigo + '" detectado pelo nome do arquivo!');
+                }
+            });
         }
 
         if (cidSelect) {
             cidSelect.onchange = function () {
-                carregarSetoresDaCidade(cidSelect.value, '');
+                var novaCid = cidSelect.value;
+                var pref = '';
+                if (activeIdx >= 0 && gpkgItems[activeIdx]) {
+                    var curIt = gpkgItems[activeIdx];
+                    curIt.contrato_id = novaCid;
+                    obterSetoresCidadeCached(novaCid).then(function (opts) {
+                        var det = detectarSetorEmOpcoes(curIt.file.name, opts);
+                        carregarSetoresDaCidade(novaCid, det || '');
+                    });
+                } else {
+                    carregarSetoresDaCidade(novaCid, pref);
+                }
             };
         }
         if (setorSelect) {
             setorSelect.onchange = function () {
-                atualizarMetadadosSetorInlog(cidSelect ? cidSelect.value : contratoId, setorSelect.value);
+                var cod = setorSelect.value;
+                var cid = cidSelect ? cidSelect.value : contratoId;
+                if (activeIdx >= 0 && gpkgItems[activeIdx]) {
+                    gpkgItems[activeIdx].setor_codigo = cod;
+                    atualizarMetadadosSetorInlog(cid, cod, gpkgItems[activeIdx]);
+                    renderizarFilaGpkg();
+                } else {
+                    atualizarMetadadosSetorInlog(cid, cod, null);
+                }
             };
         }
+        ['solGpkgSetorInlog', 'solGpkgMacroInlog', 'solGpkgRotaNome', 'solGpkgApelido'].forEach(function (idCampo) {
+            var el = $(idCampo);
+            if (el) el.addEventListener('input', salvarFormularioNoItemAtivo);
+        });
+        ['solGpkgChkAtualizarSetorGis', 'solGpkgChkAtualizarLocal', 'solGpkgChkPublicarInlog'].forEach(function (idChk) {
+            var el = $(idChk);
+            if (el) el.addEventListener('change', salvarFormularioNoItemAtivo);
+        });
+
         if (btnFile && inpFile) {
-            btnFile.onclick = function () { inpFile.click(); };
+            btnFile.onclick = function () { if (!executandoFila) inpFile.click(); };
             inpFile.onchange = function () {
-                var f = this.files && this.files[0];
-                if (!f) return;
-                _gpkgFileAtual = f;
-                if ($('solGpkgFileLabel')) $('solGpkgFileLabel').textContent = '✅ ' + f.name + ' (' + Math.round(f.size / 1024) + ' KB)';
-                tentarDetectarSetorPeloNomeArquivo(f.name);
+                if (this.files && this.files.length) {
+                    adicionarArquivosGpkg(this.files);
+                }
+                this.value = '';
+            };
+        }
+        if (btnLimpar) {
+            btnLimpar.onclick = function () {
+                if (executandoFila) return;
+                gpkgItems = [];
+                activeIdx = -1;
+                _gpkgFileAtual = null;
+                renderizarFilaGpkg();
             };
         }
 
-        function coletarParamsGpkg() {
-            if (!_gpkgFileAtual) {
-                crToast('Selecione primeiro o arquivo .gpkg editado no QGIS.');
+        function validarListaGpkg(exigirAcao) {
+            salvarFormularioNoItemAtivo();
+            if (!gpkgItems.length) {
+                crToast('Selecione primeiro um ou mais arquivos .gpkg editados no QGIS.');
                 return null;
             }
-            var cid = (cidSelect && cidSelect.value) || contratoId;
-            var setor = (setorSelect && setorSelect.value) || '';
-            if (!cid || !setor) {
-                crToast('Escolha a cidade e o setor de destino.');
-                return null;
+            for (var i = 0; i < gpkgItems.length; i++) {
+                var it = gpkgItems[i];
+                if (!it.contrato_id || !it.setor_codigo) {
+                    selecionarItemAtivo(i);
+                    crToast('Escolha a cidade e o setor para o arquivo "' + it.file.name + '".');
+                    return null;
+                }
+                if (exigirAcao && !it.atualizar_setor_gis && !it.atualizar_local && !it.publicar_inlog) {
+                    selecionarItemAtivo(i);
+                    crToast('Marque ao menos uma ação (GIS Eyes, Sistema LC ou Inlog) para "' + it.file.name + '".');
+                    return null;
+                }
             }
-            return {
-                file: _gpkgFileAtual,
-                contrato_id: cid,
-                setor_codigo: setor,
-                setor_descricao_inlog: ($('solGpkgSetorInlog') && $('solGpkgSetorInlog').value.trim()) || '',
-                macro_setor: ($('solGpkgMacroInlog') && $('solGpkgMacroInlog').value.trim()) || '',
-                rota_nome: ($('solGpkgRotaNome') && $('solGpkgRotaNome').value.trim()) || 'ROTA SUB',
-                apelido_rota: ($('solGpkgApelido') && $('solGpkgApelido').value.trim()) || 'ROTA SUB',
-                atualizar_setor_gis: $('solGpkgChkAtualizarSetorGis') ? $('solGpkgChkAtualizarSetorGis').checked : true,
-                atualizar_local: $('solGpkgChkAtualizarLocal') ? $('solGpkgChkAtualizarLocal').checked : true,
-                publicar_inlog: $('solGpkgChkPublicarInlog') ? $('solGpkgChkPublicarInlog').checked : true,
-                sol_id: solId || ''
-            };
+            return gpkgItems.slice();
         }
 
         function dispararConversaoZip(btn, labelPadrao, tipoConv) {
-            var params = coletarParamsGpkg();
-            if (!params) return;
+            var lista = validarListaGpkg(false);
+            if (!lista) return;
             btn.disabled = true;
-            btn.textContent = '⏳ Convertendo...';
-            blobParaBase64(params.file).then(function (b64) {
-                return fetch('/api/correcao-rotas/converter-gpkg-shp', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        tipo: tipoConv,
-                        gpkg_base64: b64,
-                        contrato_id: params.contrato_id,
-                        setor_codigo: params.setor_codigo,
-                        setor_descricao_inlog: params.setor_descricao_inlog,
-                        macro_setor: params.macro_setor,
-                        rota_nome: params.rota_nome,
-                        apelido_rota: params.apelido_rota
-                    })
-                }).then(function (r) { return r.json(); });
-            }).then(function (res) {
-                btn.disabled = false;
-                btn.textContent = labelPadrao;
-                if (!res || !res.sucesso) {
-                    crToast('Erro ao converter: ' + ((res && res.erro) || 'falha desconhecida'));
+            var total = lista.length;
+            var okCount = 0;
+
+            function processarIdx(i) {
+                if (i >= total) {
+                    btn.disabled = false;
+                    atualizarLabelsBotoes();
+                    if (total > 1) crToast('Conversão concluída: ' + okCount + '/' + total + ' arquivo(s) baixado(s)!');
                     return;
                 }
-                var bin = atob(res.zip_base64);
-                var bytes = new Uint8Array(bin.length);
-                for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                baixarBlob(new Blob([bytes], { type: 'application/zip' }), res.zip_filename || (tipoConv === 'setor' ? 'setor.zip' : 'rotas.zip'));
-                var rsm = res.resumo || {};
-                if (tipoConv === 'setor') {
-                    crToast('Shapefile do Setor "' + res.zip_filename + '" gerado (' + (rsm.clusters || 1) + ' cluster(s), Op: ' + (rsm.operacao_giseyes || 'DOMICILIAR F1') + ')!');
-                } else {
-                    crToast('Shapefile "' + res.zip_filename + '" gerado (' + (rsm.trechos_shapefile || 0) + ' trechos, ' + (rsm.km_coleta || 0) + ' km coleta)!');
-                }
-            }).catch(function (e) {
-                btn.disabled = false;
-                btn.textContent = labelPadrao;
-                crToast('Falha na conversão: ' + e.message);
-            });
+                var params = lista[i];
+                btn.textContent = total > 1 ? ('⏳ Convertendo ' + (i + 1) + '/' + total + '...') : '⏳ Convertendo...';
+                blobParaBase64(params.file).then(function (b64) {
+                    return fetch('/api/correcao-rotas/converter-gpkg-shp', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            tipo: tipoConv,
+                            gpkg_base64: b64,
+                            contrato_id: params.contrato_id,
+                            setor_codigo: params.setor_codigo,
+                            setor_descricao_inlog: params.setor_descricao_inlog,
+                            macro_setor: params.macro_setor,
+                            rota_nome: params.rota_nome,
+                            apelido_rota: params.apelido_rota
+                        })
+                    }).then(function (r) { return r.json(); });
+                }).then(function (res) {
+                    if (!res || !res.sucesso) {
+                        crToast('Erro em ' + params.file.name + ': ' + ((res && res.erro) || 'falha desconhecida'));
+                    } else {
+                        okCount++;
+                        var bin = atob(res.zip_base64);
+                        var bytes = new Uint8Array(bin.length);
+                        for (var k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+                        baixarBlob(new Blob([bytes], { type: 'application/zip' }), res.zip_filename || (tipoConv === 'setor' ? 'setor.zip' : 'rotas.zip'));
+                        if (total === 1) {
+                            var rsm = res.resumo || {};
+                            if (tipoConv === 'setor') {
+                                crToast('Shapefile do Setor "' + res.zip_filename + '" gerado (' + (rsm.clusters || 1) + ' cluster(s), Op: ' + (rsm.operacao_giseyes || 'DOMICILIAR F1') + ')!');
+                            } else {
+                                crToast('Shapefile "' + res.zip_filename + '" gerado (' + (rsm.trechos_shapefile || 0) + ' trechos, ' + (rsm.km_coleta || 0) + ' km coleta)!');
+                            }
+                        }
+                    }
+                    processarIdx(i + 1);
+                }).catch(function (e) {
+                    crToast('Falha em ' + params.file.name + ': ' + e.message);
+                    processarIdx(i + 1);
+                });
+            }
+            processarIdx(0);
         }
 
         if ($('btnSolConverterShpZip')) {
@@ -3012,35 +3295,33 @@
 
         if ($('btnSolPublicarInlog')) {
             $('btnSolPublicarInlog').onclick = function () {
-                var params = coletarParamsGpkg();
-                if (!params) return;
-                if (!params.atualizar_setor_gis && !params.atualizar_local && !params.publicar_inlog) {
-                    crToast('Marque ao menos uma ação (GIS Eyes, Sistema LC ou Inlog).');
-                    return;
-                }
+                var lista = validarListaGpkg(true);
+                if (!lista) return;
                 var btn = this;
+                executandoFila = true;
                 btn.disabled = true;
-                btn.textContent = '⏳ Executando automação...';
+                var total = lista.length;
                 var pWrap = $('solGpkgProgressWrap');
                 if (pWrap) pWrap.style.display = 'block';
-                if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = 'Enviando arquivo .gpkg para o servidor...';
-                if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '5%';
-                if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '5%';
                 if ($('solGpkgProgLogs')) $('solGpkgProgLogs').textContent = '';
                 if ($('solGpkgProgLinks')) $('solGpkgProgLinks').innerHTML = '';
 
-                var logsPreAgente = [];
-                function atualizarLogsUI(logsSrv) {
+                var logsGlobais = [];
+                var linksGlobaisHtml = [];
+                var concluidosOk = 0;
+                var concluidosErro = 0;
+
+                function renderLogs(logsItemAtual) {
                     if ($('solGpkgProgLogs')) {
-                        var todos = logsPreAgente.concat(logsSrv || []);
+                        var todos = logsGlobais.concat(logsItemAtual || []);
                         $('solGpkgProgLogs').textContent = todos.join('\n');
                         $('solGpkgProgLogs').scrollTop = $('solGpkgProgLogs').scrollHeight;
                     }
                 }
 
-                function checarAgenteGisLocal() {
+                function checarAgenteGisLocal(precisaGis) {
                     var ehLocal = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
-                    if (ehLocal || !params.atualizar_setor_gis) return Promise.resolve(false);
+                    if (ehLocal || !precisaGis) return Promise.resolve(false);
                     var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
                     var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 1300) : null;
                     return fetch('http://127.0.0.1:18765/health', ctrl ? { signal: ctrl.signal } : {})
@@ -3049,172 +3330,213 @@
                         .catch(function () { if (timer) clearTimeout(timer); return false; });
                 }
 
-                blobParaBase64(params.file).then(function (b64) {
-                    return checarAgenteGisLocal().then(function (agenteAtivo) {
-                        if (!agenteAtivo) {
-                            return { b64: b64, atualizarNoServidor: params.atualizar_setor_gis };
+                function executarUmItem(params, idx) {
+                    return new Promise(function (resolve) {
+                        var pref = total > 1 ? ('[' + (idx + 1) + '/' + total + ' · ' + params.file.name + '] ') : '';
+                        params.status = 'rodando';
+                        renderizarFilaGpkg();
+                        btn.textContent = total > 1 ? ('⏳ Processando ' + (idx + 1) + '/' + total + '...') : '⏳ Executando automação...';
+                        if (total > 1) logsGlobais.push('\n========== ' + pref + (cidadesLabelMap[params.contrato_id] || params.contrato_id) + ' / ' + params.setor_codigo + ' ==========');
+                        var logsPreAgente = [];
+
+                        function setProg(pctItem, etapaTxt) {
+                            var pctGlobal = Math.round(((idx + (Number(pctItem || 0) / 100.0)) / total) * 100);
+                            if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = pref + (etapaTxt || '');
+                            if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = pctGlobal + '%';
+                            if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = pctGlobal + '%';
                         }
-                        if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = 'Agente local Windows detectado! Gerando Shape do Setor para GIS Eyes...';
-                        if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '15%';
-                        if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '15%';
-                        logsPreAgente.push('[Agente Local] 🖥️ Agente Windows (127.0.0.1:18765) detectado. Gerando Shape do Setor...');
-                        atualizarLogsUI([]);
 
-                        return fetch('/api/correcao-rotas/converter-gpkg-shp', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                tipo: 'setor',
-                                gpkg_base64: b64,
-                                contrato_id: params.contrato_id,
-                                setor_codigo: params.setor_codigo,
-                                setor_descricao_inlog: params.setor_descricao_inlog,
-                                macro_setor: params.macro_setor,
-                                sincronizar_inlog: true
-                            })
-                        }).then(function (r) { return r.json(); }).then(function (convSetor) {
-                            if (!convSetor || !convSetor.sucesso || !convSetor.zip_base64) {
-                                throw new Error((convSetor && convSetor.erro) || 'Falha ao gerar Shapefile do Setor.');
-                            }
-                            if (Array.isArray(convSetor.logs_sync)) {
-                                convSetor.logs_sync.forEach(function (l) { logsPreAgente.push('[SetoresBack] ' + l); });
-                            }
-                            if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = 'Executando clientetvt4.exe (GIS Eyes) no seu computador Windows...';
-                            if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '30%';
-                            if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '30%';
-                            logsPreAgente.push('[Agente Local] 🚀 Enviando ' + (convSetor.zip_filename || 'setor.zip') + ' para clientetvt4.exe...');
-                            atualizarLogsUI([]);
+                        setProg(5, 'Enviando arquivo .gpkg para o servidor...');
+                        renderLogs([]);
 
-                            return fetch('http://127.0.0.1:18765/atualizar-setor', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    zip_setor_base64: convSetor.zip_base64,
-                                    zip_filename: convSetor.zip_filename || '',
-                                    contrato_id: params.contrato_id
-                                })
-                            }).then(function (r) { return r.json(); }).then(function (agRes) {
-                                if (agRes && Array.isArray(agRes.logs)) {
-                                    agRes.logs.forEach(function (l) { logsPreAgente.push('[Agente Local] ' + l); });
+                        blobParaBase64(params.file).then(function (b64) {
+                            return checarAgenteGisLocal(params.atualizar_setor_gis).then(function (agenteAtivo) {
+                                if (!agenteAtivo) {
+                                    return { b64: b64, atualizarNoServidor: params.atualizar_setor_gis };
                                 }
-                                if (!agRes || !agRes.sucesso) {
-                                    throw new Error('Agente Local GIS Eyes: ' + ((agRes && agRes.erro) || 'falha desconhecida'));
-                                }
-                                atualizarLogsUI([]);
-                                return fetch('/api/rotas/inlog/deduplicar_setor', {
+                                setProg(15, 'Agente local Windows detectado! Gerando Shape do Setor para GIS Eyes...');
+                                logsPreAgente.push('[Agente Local] 🖥️ Agente Windows (127.0.0.1:18765) detectado. Gerando Shape do Setor...');
+                                renderLogs(logsPreAgente);
+
+                                return fetch('/api/correcao-rotas/converter-gpkg-shp', {
                                     method: 'POST',
                                     headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify({
+                                        tipo: 'setor',
+                                        gpkg_base64: b64,
                                         contrato_id: params.contrato_id,
                                         setor_codigo: params.setor_codigo,
-                                        resumo_setor: convSetor.resumo || {}
+                                        setor_descricao_inlog: params.setor_descricao_inlog,
+                                        macro_setor: params.macro_setor,
+                                        sincronizar_inlog: true
                                     })
-                                }).then(function (r) { return r.json(); }).then(function (ddRes) {
-                                    if (ddRes && Array.isArray(ddRes.logs)) {
-                                        ddRes.logs.forEach(function (l) { logsPreAgente.push('[Pós-GIS] ' + l); });
+                                }).then(function (r) { return r.json(); }).then(function (convSetor) {
+                                    if (!convSetor || !convSetor.sucesso || !convSetor.zip_base64) {
+                                        throw new Error((convSetor && convSetor.erro) || 'Falha ao gerar Shapefile do Setor.');
                                     }
-                                    atualizarLogsUI([]);
-                                    return {
-                                        b64: b64,
-                                        atualizarNoServidor: false,
-                                        setorDescricaoAtual: (convSetor.resumo && convSetor.resumo.setor) || params.setor_descricao_inlog
-                                    };
-                                }).catch(function () {
-                                    return {
-                                        b64: b64,
-                                        atualizarNoServidor: false,
-                                        setorDescricaoAtual: (convSetor.resumo && convSetor.resumo.setor) || params.setor_descricao_inlog
-                                    };
+                                    if (Array.isArray(convSetor.logs_sync)) {
+                                        convSetor.logs_sync.forEach(function (l) { logsPreAgente.push('[SetoresBack] ' + l); });
+                                    }
+                                    setProg(30, 'Executando clientetvt4.exe (GIS Eyes) no seu computador Windows...');
+                                    logsPreAgente.push('[Agente Local] 🚀 Enviando ' + (convSetor.zip_filename || 'setor.zip') + ' para clientetvt4.exe...');
+                                    renderLogs(logsPreAgente);
+
+                                    return fetch('http://127.0.0.1:18765/atualizar-setor', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                            zip_setor_base64: convSetor.zip_base64,
+                                            zip_filename: convSetor.zip_filename || '',
+                                            contrato_id: params.contrato_id
+                                        })
+                                    }).then(function (r) { return r.json(); }).then(function (agRes) {
+                                        if (agRes && Array.isArray(agRes.logs)) {
+                                            agRes.logs.forEach(function (l) { logsPreAgente.push('[Agente Local] ' + l); });
+                                        }
+                                        if (!agRes || !agRes.sucesso) {
+                                            throw new Error('Agente Local GIS Eyes: ' + ((agRes && agRes.erro) || 'falha desconhecida'));
+                                        }
+                                        renderLogs(logsPreAgente);
+                                        return fetch('/api/rotas/inlog/deduplicar_setor', {
+                                            method: 'POST',
+                                            headers: { 'Content-Type': 'application/json' },
+                                            body: JSON.stringify({
+                                                contrato_id: params.contrato_id,
+                                                setor_codigo: params.setor_codigo,
+                                                resumo_setor: convSetor.resumo || {}
+                                            })
+                                        }).then(function (r) { return r.json(); }).then(function (ddRes) {
+                                            if (ddRes && Array.isArray(ddRes.logs)) {
+                                                ddRes.logs.forEach(function (l) { logsPreAgente.push('[Pós-GIS] ' + l); });
+                                            }
+                                            renderLogs(logsPreAgente);
+                                            return {
+                                                b64: b64,
+                                                atualizarNoServidor: false,
+                                                setorDescricaoAtual: (convSetor.resumo && convSetor.resumo.setor) || params.setor_descricao_inlog
+                                            };
+                                        }).catch(function () {
+                                            return {
+                                                b64: b64,
+                                                atualizarNoServidor: false,
+                                                setorDescricaoAtual: (convSetor.resumo && convSetor.resumo.setor) || params.setor_descricao_inlog
+                                            };
+                                        });
+                                    });
                                 });
                             });
+                        }).then(function (ctx) {
+                            return fetch('/api/correcao-rotas/publicar-gpkg-inlog', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    gpkg_base64: ctx.b64,
+                                    contrato_id: params.contrato_id,
+                                    setor_codigo: params.setor_codigo,
+                                    setor_descricao_inlog: ctx.setorDescricaoAtual || params.setor_descricao_inlog,
+                                    macro_setor: params.macro_setor,
+                                    rota_nome: params.rota_nome,
+                                    apelido_rota: params.apelido_rota,
+                                    atualizar_setor_gis: ctx.atualizarNoServidor,
+                                    atualizar_local: params.atualizar_local,
+                                    publicar_inlog: params.publicar_inlog,
+                                    sol_id: params.sol_id
+                                })
+                            }).then(function (r) { return r.json(); });
+                        }).then(function (startRes) {
+                            if (!startRes || !startRes.sucesso || !startRes.job_id) {
+                                throw new Error((startRes && startRes.erro) || 'falha ao iniciar publicação');
+                            }
+                            var jobId = startRes.job_id;
+                            if (_gpkgPollTimer) clearInterval(_gpkgPollTimer);
+                            _gpkgPollTimer = setInterval(function () {
+                                fetch('/api/correcao-rotas/publicar-status?job_id=' + encodeURIComponent(jobId))
+                                    .then(function (r) { return r.json(); })
+                                    .then(function (st) {
+                                        if (!st || !st.sucesso) return;
+                                        setProg(Number(st.progresso || 0), st.etapa_atual || '');
+                                        renderLogs(logsPreAgente.concat(st.logs || []));
+
+                                        if (st.status === 'CONCLUIDO' || st.status === 'ERRO') {
+                                            clearInterval(_gpkgPollTimer);
+                                            _gpkgPollTimer = null;
+                                            logsGlobais = logsGlobais.concat(logsPreAgente, st.logs || []);
+
+                                            if (st.tem_zip) {
+                                                linksGlobaisHtml.push('<a class="cr-btn-sec" href="/api/correcao-rotas/publicar-download-zip?job_id=' + encodeURIComponent(jobId) + '" style="text-decoration:none;background:#FFFFFF;">⬇ ' + esc(st.zip_filename || (params.setor_codigo + '_rotas.zip')) + '</a>');
+                                            }
+                                            if (st.tem_zip_setor) {
+                                                linksGlobaisHtml.push('<a class="cr-btn-sec" href="/api/correcao-rotas/publicar-download-zip?job_id=' + encodeURIComponent(jobId) + '&tipo=setor" style="text-decoration:none;background:#FFFFFF;">🗺️ ' + esc(st.zip_setor_filename || (params.setor_codigo + '_setor.zip')) + '</a>');
+                                            }
+                                            if (st.status === 'CONCLUIDO' && st.resultado && st.resultado.inlog && st.resultado.inlog.url_editor) {
+                                                linksGlobaisHtml.push('<a class="cr-btn" href="' + esc(st.resultado.inlog.url_editor) + '" target="_blank" style="text-decoration:none;padding:7px 12px;font-size:0.78rem;">↗ Inlog (' + esc(params.setor_codigo) + ')</a>');
+                                            }
+                                            if ($('solGpkgProgLinks')) $('solGpkgProgLinks').innerHTML = linksGlobaisHtml.join('');
+
+                                            if (st.status === 'CONCLUIDO') {
+                                                params.status = 'ok';
+                                                concluidosOk++;
+                                            } else {
+                                                params.status = 'erro';
+                                                concluidosErro++;
+                                                logsGlobais.push('[ERRO] ' + params.file.name + ': ' + (st.erro || 'falha desconhecida'));
+                                            }
+                                            renderizarFilaGpkg();
+                                            resolve();
+                                        }
+                                    })
+                                    .catch(function () {});
+                            }, 1100);
+                        }).catch(function (e) {
+                            params.status = 'erro';
+                            concluidosErro++;
+                            logsGlobais = logsGlobais.concat(logsPreAgente, ['[ERRO] ' + params.file.name + ': ' + e.message]);
+                            renderLogs([]);
+                            renderizarFilaGpkg();
+                            resolve();
                         });
                     });
-                }).then(function (ctx) {
-                    return fetch('/api/correcao-rotas/publicar-gpkg-inlog', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            gpkg_base64: ctx.b64,
-                            contrato_id: params.contrato_id,
-                            setor_codigo: params.setor_codigo,
-                            setor_descricao_inlog: ctx.setorDescricaoAtual || params.setor_descricao_inlog,
-                            macro_setor: params.macro_setor,
-                            rota_nome: params.rota_nome,
-                            apelido_rota: params.apelido_rota,
-                            atualizar_setor_gis: ctx.atualizarNoServidor,
-                            atualizar_local: params.atualizar_local,
-                            publicar_inlog: params.publicar_inlog,
-                            sol_id: params.sol_id
-                        })
-                    }).then(function (r) { return r.json(); });
-                }).then(function (startRes) {
-                    if (!startRes || !startRes.sucesso || !startRes.job_id) {
+                }
+
+                function rodarProximo(i) {
+                    if (i >= total) {
+                        executandoFila = false;
                         btn.disabled = false;
-                        btn.textContent = '🚀 Converter, Atualizar Sistema e Publicar na Inlog';
-                        crToast('Erro ao iniciar publicação: ' + ((startRes && startRes.erro) || 'falha'));
+                        atualizarLabelsBotoes();
+                        if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '100%';
+                        if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '100%';
+                        if ($('solGpkgProgEtapa')) {
+                            $('solGpkgProgEtapa').textContent = total > 1
+                                ? ('Fila finalizada: ' + concluidosOk + ' concluído(s)' + (concluidosErro ? (', ' + concluidosErro + ' erro(s)') : '') + '.')
+                                : (concluidosOk ? 'Concluído com sucesso!' : 'Finalizado com erro.');
+                        }
+                        if (concluidosOk > 0) {
+                            crToast(total > 1
+                                ? ('Fila finalizada: ' + concluidosOk + '/' + total + ' rota(s) publicada(s)!')
+                                : 'Rota convertida e publicada com sucesso!');
+                            if ($('solSelectNovoStatus') && concluidosErro === 0) $('solSelectNovoStatus').value = 'CONCLUIDA';
+                            atualizarBadgePendentesAdmin();
+                            if (solId && concluidosErro === 0) {
+                                var cardItem = document.querySelector('#solListaContainer .sol-card-item[data-id="' + solId + '"] .sol-status-pill');
+                                if (cardItem) {
+                                    cardItem.className = 'sol-status-pill sol-status-CONCLUIDA';
+                                    cardItem.textContent = 'Concluída';
+                                }
+                            }
+                            var algumaLocal = lista.some(function (it) { return it.atualizar_local && it.status === 'ok'; });
+                            if (algumaLocal && window.__SISTEMA_LC__) {
+                                var btnRef = document.getElementById('btnAtualizar');
+                                if (btnRef) btnRef.click();
+                            }
+                        } else {
+                            crToast('Erro na automação — verifique o log abaixo.');
+                        }
                         return;
                     }
-                    var jobId = startRes.job_id;
-                    if (_gpkgPollTimer) clearInterval(_gpkgPollTimer);
-                    _gpkgPollTimer = setInterval(function () {
-                        fetch('/api/correcao-rotas/publicar-status?job_id=' + encodeURIComponent(jobId))
-                            .then(function (r) { return r.json(); })
-                            .then(function (st) {
-                                if (!st || !st.sucesso) return;
-                                var pct = Number(st.progresso || 0);
-                                if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = st.etapa_atual || '';
-                                if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = pct + '%';
-                                if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = pct + '%';
-                                atualizarLogsUI(st.logs || []);
+                    executarUmItem(lista[i], i).then(function () { rodarProximo(i + 1); });
+                }
 
-                                if (st.status === 'CONCLUIDO' || st.status === 'ERRO') {
-                                    clearInterval(_gpkgPollTimer);
-                                    _gpkgPollTimer = null;
-                                    btn.disabled = false;
-                                    btn.textContent = '🚀 Converter, Atualizar Sistema e Publicar na Inlog';
-
-                                    var linksHtml = '';
-                                    if (st.tem_zip) {
-                                        linksHtml += '<a class="cr-btn-sec" href="/api/correcao-rotas/publicar-download-zip?job_id=' + encodeURIComponent(jobId) + '" style="text-decoration:none;background:#FFFFFF;">⬇ Baixar ' + esc(st.zip_filename || 'rotas.zip') + '</a>';
-                                    }
-                                    if (st.tem_zip_setor) {
-                                        linksHtml += '<a class="cr-btn-sec" href="/api/correcao-rotas/publicar-download-zip?job_id=' + encodeURIComponent(jobId) + '&tipo=setor" style="text-decoration:none;background:#FFFFFF;">🗺️ Baixar ' + esc(st.zip_setor_filename || 'setor.zip') + '</a>';
-                                    }
-                                    if (st.status === 'CONCLUIDO' && st.resultado && st.resultado.inlog && st.resultado.inlog.url_editor) {
-                                        linksHtml += '<a class="cr-btn" href="' + esc(st.resultado.inlog.url_editor) + '" target="_blank" style="text-decoration:none;padding:7px 12px;font-size:0.78rem;">↗ Abrir Rota na Inlog</a>';
-                                    }
-                                    if ($('solGpkgProgLinks')) $('solGpkgProgLinks').innerHTML = linksHtml;
-
-                                    if (st.status === 'CONCLUIDO') {
-                                        crToast('Rota convertida e publicada com sucesso!');
-                                        if ($('solSelectNovoStatus')) $('solSelectNovoStatus').value = 'CONCLUIDA';
-                                        atualizarBadgePendentesAdmin();
-                                        if (params.sol_id) {
-                                            var cardItem = document.querySelector('#solListaContainer .sol-card-item[data-id="' + params.sol_id + '"] .sol-status-pill');
-                                            if (cardItem) {
-                                                cardItem.className = 'sol-status-pill sol-status-CONCLUIDA';
-                                                cardItem.textContent = 'Concluída';
-                                            }
-                                        }
-                                        if (params.atualizar_local && window.__SISTEMA_LC__) {
-                                            var selC = document.getElementById('selectCidade');
-                                            if (selC && selC.value === params.contrato_id) {
-                                                var btnRef = document.getElementById('btnAtualizar');
-                                                if (btnRef) btnRef.click();
-                                            }
-                                        }
-                                    } else {
-                                        crToast('Erro na automação: ' + (st.erro || 'verifique o log'));
-                                    }
-                                }
-                            })
-                            .catch(function () {});
-                    }, 1100);
-                }).catch(function (e) {
-                    btn.disabled = false;
-                    btn.textContent = '🚀 Converter, Atualizar Sistema e Publicar na Inlog';
-                    crToast('Falha ao iniciar publicação: ' + e.message);
-                });
+                rodarProximo(0);
             };
         }
 

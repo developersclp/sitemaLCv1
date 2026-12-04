@@ -747,6 +747,114 @@ body.cr-ativo #crLegendaMapa {
     border-top: 1px solid #1E293B;
     padding-top: 6px;
 }
+.sol-gpkg-queue {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0 10px 0;
+    padding: 8px 10px;
+    background: #F8FAFC;
+    border: 1px solid #CBD5E1;
+    border-radius: 9px;
+}
+.sol-gpkg-queue-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: #334155;
+}
+.sol-gpkg-queue-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.sol-gpkg-qitem {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    border: 1.5px solid #CBD5E1;
+    background: #FFFFFF;
+    color: #0F172A;
+    font-size: 0.73rem;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    max-width: 100%;
+}
+.sol-gpkg-qitem:hover {
+    border-color: #16A34A;
+    background: #F0FDF4;
+}
+.sol-gpkg-qitem.ativo {
+    border-color: #038242;
+    background: #DCFCE7;
+    box-shadow: 0 0 0 2px rgba(3, 130, 66, 0.16);
+}
+.sol-gpkg-qitem.rodando {
+    border-color: #0284C7;
+    background: #E0F2FE;
+}
+.sol-gpkg-qitem.ok {
+    border-color: #16A34A;
+    background: #ECFDF5;
+}
+.sol-gpkg-qitem.erro {
+    border-color: #DC2626;
+    background: #FEF2F2;
+}
+.sol-gpkg-qitem-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.25;
+}
+.sol-gpkg-qitem-name {
+    font-weight: 700;
+    color: #0F172A;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 210px;
+}
+.sol-gpkg-qitem-sub {
+    font-size: 0.66rem;
+    color: #475569;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 210px;
+}
+.sol-gpkg-qitem-rm {
+    border: none;
+    background: transparent;
+    color: #94A3B8;
+    font-size: 0.8rem;
+    font-weight: 800;
+    cursor: pointer;
+    padding: 0 2px;
+    line-height: 1;
+}
+.sol-gpkg-qitem-rm:hover {
+    color: #DC2626;
+}
+.sol-gpkg-edit-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+    margin-bottom: 6px;
+    border-radius: 7px;
+    background: #ECFDF5;
+    border: 1px solid #A7F3D0;
+    font-size: 0.72rem;
+    color: #065F46;
+    font-weight: 700;
+}
 
 @media (max-width: 900px) {
     #crPainelLateral {
