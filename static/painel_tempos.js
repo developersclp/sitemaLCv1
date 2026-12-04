@@ -644,6 +644,37 @@
         });
     }
 
+    function injetarBotaoPdfAba(box) {
+        if (!box) return;
+        var firstHead = box.querySelector('.pt-panel-head');
+        if (firstHead && !firstHead.querySelector('.pt-btn-pdf')) {
+            var btnPdf = document.createElement('button');
+            btnPdf.type = 'button';
+            btnPdf.className = 'pt-btn-pdf';
+            btnPdf.setAttribute('data-pdf-aba', state.abaAtiva);
+            btnPdf.innerHTML = '📄 Extrair PDF';
+            btnPdf.title = 'Gerar relatório PDF profissional individual desta aba';
+            btnPdf.addEventListener('click', function (ev) {
+                ev.stopPropagation();
+                exportarPdfAba(state.abaAtiva);
+            });
+            var rightWrap = firstHead.querySelector('div[style*="display:flex"], .pt-segmented');
+            if (rightWrap && rightWrap.className.indexOf('pt-segmented') < 0) {
+                rightWrap.appendChild(btnPdf);
+            } else {
+                var holder = document.createElement('div');
+                holder.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+                if (rightWrap) {
+                    rightWrap.parentNode.insertBefore(holder, rightWrap);
+                    holder.appendChild(rightWrap);
+                } else {
+                    firstHead.appendChild(holder);
+                }
+                holder.appendChild(btnPdf);
+            }
+        }
+    }
+
     function renderizarConteudoAba() {
         var box = $('ptTabContent');
         if (!box || !state.dados) return;
@@ -654,6 +685,421 @@
         else if (state.abaAtiva === 'timeline') renderAbaTimeline(box);
         else if (state.abaAtiva === 'ciclo') renderAbaCiclo(box);
         else renderAbaInsights(box);
+        injetarBotaoPdfAba(box);
+    }
+
+    function exportarPdfAba(aba) {
+        if (!state.dados) return;
+        var r = state.dados.resumo || {};
+        var isMes = r.modo === 'mes';
+        var cidadeNome = r.contrato_nome || state.cidade || '';
+        var periodoTxt = isMes
+            ? (r.rotulo_periodo || (r.data_inicio_fmt + ' a ' + r.data_fim_fmt))
+            : (r.data_formatada || state.data || '');
+        var ehRascol = (state.cidade === 'jaboatao') || (r.contrato_id === 'jaboatao');
+        var platNome = ehRascol ? 'Rascol' : 'Inlog';
+        var geradoEm = new Date().toLocaleString('pt-BR');
+
+        var filtrosAtivos = [];
+        if (state.turnoFiltro && state.turnoFiltro !== 'all') filtrosAtivos.push('Turno: ' + (state.turnoFiltro === 'DIURNO' ? 'Diurno' : 'Noturno'));
+        if (state.setorFiltro && state.setorFiltro !== 'all') filtrosAtivos.push('Setor: ' + state.setorFiltro);
+        if (state.placaFiltro && state.placaFiltro !== 'all') filtrosAtivos.push('Caminhão: ' + state.placaFiltro);
+        if (state.busca) filtrosAtivos.push('Busca: "' + state.busca + '"');
+        if (aba === 'semana' && state.somenteAlertasSemana) filtrosAtivos.push('Somente setores com alerta');
+        if (aba === 'jornada' && state.somenteAlertasJornada) filtrosAtivos.push('Somente Hora Extra / Urgência (≥ 08h20)');
+        var filtrosResumo = filtrosAtivos.length ? filtrosAtivos.join(' · ') : 'Todos os turnos e setores';
+
+        var metaAba = {
+            setores: { titulo: 'Relação Completa de Setores & Caminhões', sub: 'Detalhamento de execução, janelas operacionais, cobertura e frota por setor' },
+            semana: { titulo: 'Tempo Médio por Setor × Dia da Semana', sub: 'Comparativo semanal do tempo efetivo médio por setor e desvios no mês' },
+            jornada: { titulo: 'Tempo de Jornada (Entrada → Saída) × Dia da Semana', sub: 'Controle de jornada operacional por setor · Padrão < 08h20 · Hora Extra 08h20–10h20 · Urgência > 10h20' },
+            caminhoes: { titulo: 'Frota & Decomposição Completa de Jornada', sub: 'Análise individual por caminhão: garagem, setor, trajetos diurno/noturno, aterro e eficiência' },
+            timeline: { titulo: isMes ? 'Evolução Diária de Horas Operadas no Mês' : 'Linha do Tempo Operacional 24h (Gantt)', sub: isMes ? 'Série diária consolidada de setores, tempos, cobertura e descargas no aterro' : ('Distribuição horária 24h (' + (state.ganttModo === 'setor' ? 'Por Setor' : 'Por Caminhão') + ')') },
+            ciclo: { titulo: 'Garagem, Decomposição de Trajetos & Aterro', sub: 'Ciclo operacional completo, tempos de deslocamento e registro detalhado de descargas' },
+            insights: { titulo: 'Curva de Ocupação Horária & Diagnóstico Operacional', sub: 'Perfil horário de atividade da frota e principais destaques automáticos do período' }
+        }[aba] || { titulo: 'Painel de Tempos & Operação', sub: '' };
+
+        var corpoHtml = '';
+
+        if (aba === 'setores') {
+            var setores = ordenarLista(filtrarSetores(), state.sortSetor.col, state.sortSetor.dir);
+            var nConc = setores.filter(function (s) { return s.status_execucao === 'CONCLUIDO'; }).length;
+            var medEf = setores.length ? setores.reduce(function (a, s) { return a + Number(isMes ? s.tempo_efetivo_medio_s : s.tempo_efetivo_s || 0); }, 0) / setores.length : 0;
+            var medCob = setores.length ? setores.reduce(function (a, s) { return a + Number(s.pct_cobertura || 0); }, 0) / setores.length : 0;
+            var kmTotS = setores.reduce(function (a, s) { return a + Number(s.km_coletado || 0); }, 0);
+            corpoHtml += '<div class="pdf-kpis">' +
+                '<div class="pdf-kpi"><div class="lbl">SETORES LISTADOS</div><div class="val">' + setores.length + '</div><div class="sub">' + nConc + ' concluído(s)</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">COBERTURA MÉDIA</div><div class="val ok">' + medCob.toFixed(1) + '%</div><div class="sub">' + kmTotS.toFixed(1) + ' km coletados</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">TEMPO EFETIVO MÉDIO</div><div class="val">' + fmtDur(medEf) + '</div><div class="sub">por setor' + (isMes ? '/dia' : '') + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">FROTA ATIVA</div><div class="val">' + (r.caminhoes_ativos || 0) + '</div><div class="sub">veículo(s) em operação</div></div>' +
+                '</div>';
+
+            var trsS = setores.map(function (s) {
+                var stTxt = s.status_execucao === 'CONCLUIDO' ? '<span class="b ok">Concluído</span>' : (s.status_execucao === 'PARCIAL' ? '<span class="b warn">Parcial</span>' : '<span class="b err">Não Iniciado</span>');
+                var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
+                var cams = (s.caminhoes || []).map(function (c) { return esc(c.placa) + (c.eh_principal ? '' : ' (ap.)'); }).join(', ') || '—';
+                return '<tr>' +
+                    '<td><b>' + esc(s.codigo) + '</b>' + (isMes ? '<div class="sm">' + s.dias_executados + '/' + s.dias_previstos + ' dias</div>' : '') + '</td>' +
+                    '<td>' + turTxt + '</td>' +
+                    '<td>' + stTxt + '</td>' +
+                    '<td class="c">' + esc(s.hora_inicio_hhmm || '--:--') + ' → ' + esc(s.hora_fim_hhmm || '--:--') + '</td>' +
+                    '<td class="c"><b>' + fmtDur(s.duracao_janela_s) + '</b></td>' +
+                    '<td class="c ok"><b>' + fmtDur(isMes ? s.tempo_efetivo_medio_s : s.tempo_efetivo_s) + '</b>' + (isMes ? '<div class="sm">Tot: ' + fmtDur(s.tempo_efetivo_s) + '</div>' : '') + '</td>' +
+                    '<td class="c">' + fmtDurMin(s.tempo_intervalo_externo_s) + '</td>' +
+                    '<td class="c">' + fmtDur(s.tempo_movimento_s) + ' / ' + fmtDur(s.tempo_parado_s) + '</td>' +
+                    '<td class="c"><b>' + s.pct_cobertura + '%</b><div class="sm">' + s.km_coletado + '/' + s.km_previsto + ' km</div></td>' +
+                    '<td class="c">' + s.ritmo_min_por_km + ' min/km<div class="sm">' + s.produtividade_km_h + ' km/h</div></td>' +
+                    '<td>' + cams + '</td>' +
+                    '</tr>';
+            }).join('');
+
+            corpoHtml += '<div class="pdf-card"><table><thead><tr>' +
+                '<th>Setor</th><th>Turno</th><th>Status</th><th class="c">Início → Fim</th><th class="c">Duração Janela</th><th class="c">' + (isMes ? 'Tempo Médio/Dia' : 'Tempo Efetivo') + '</th><th class="c">Interv. Ext.</th><th class="c">Mov. / Parado</th><th class="c">Cobertura</th><th class="c">Ritmo / Prod.</th><th>Caminhões</th>' +
+                '</tr></thead><tbody>' + (trsS || '<tr><td colspan="11" class="c">Nenhum setor encontrado.</td></tr>') + '</tbody></table></div>';
+        } else if (aba === 'semana') {
+            var setSem = filtrarSetores();
+            var nomesD = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+            var nomesL = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+            var temDom = setSem.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
+            var colsD = temDom ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+            var qMA = 0, qAb = 0, sDia = {}, cDia = {};
+            setSem.forEach(function (s) {
+                var pds = s.por_dia_semana || {};
+                colsD.forEach(function (wi) {
+                    var c = pds[String(wi)];
+                    if (!c) return;
+                    sDia[wi] = (sDia[wi] || 0) + Number(c.tempo_medio_s || 0);
+                    cDia[wi] = (cDia[wi] || 0) + 1;
+                    if (c.status_desvio === 'muito_abaixo') qMA++;
+                    else if (c.status_desvio === 'abaixo') qAb++;
+                });
+            });
+            var minD = null, maxD = null;
+            colsD.forEach(function (wi) {
+                if (!cDia[wi]) return;
+                var m = sDia[wi] / cDia[wi];
+                if (!minD || m < minD.med) minD = { idx: wi, med: m };
+                if (!maxD || m > maxD.med) maxD = { idx: wi, med: m };
+            });
+            var listSem = state.somenteAlertasSemana ? setSem.filter(function (s) {
+                var pds = s.por_dia_semana || {};
+                return colsD.some(function (wi) { var c = pds[String(wi)]; return c && (c.status_desvio === 'muito_abaixo' || c.status_desvio === 'abaixo'); });
+            }) : setSem;
+
+            corpoHtml += '<div class="pdf-kpis">' +
+                '<div class="pdf-kpi ' + (qMA > 0 ? 'err-box' : 'ok-box') + '"><div class="lbl">MUITO ABAIXO (≤ -20%)</div><div class="val">' + qMA + '</div><div class="sub">' + qAb + ' moderado(s) (-10% a -20%)</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">DIA MAIS BAIXO (MÉDIA)</div><div class="val">' + (minD ? fmtDur(minD.med) : '--') + '</div><div class="sub">' + (minD ? nomesL[minD.idx] : '') + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (MÉDIA)</div><div class="val">' + (maxD ? fmtDur(maxD.med) : '--') + '</div><div class="sub">' + (maxD ? nomesL[maxD.idx] : '') + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listSem.length + '</div><div class="sub">de ' + setSem.length + ' setor(es)</div></div>' +
+                '</div>';
+
+            corpoHtml += '<div class="pdf-leg"><span><i class="sw sw-err"></i> Muito abaixo (≤ -20%)</span><span><i class="sw sw-warn"></i> Abaixo (-10% a -20%)</span><span><i class="sw sw-norm"></i> Normal</span><span><i class="sw sw-hi"></i> Muito acima (≥ +20%)</span></div>';
+
+            var trsW = listSem.map(function (s) {
+                var pds = s.por_dia_semana || {};
+                var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
+                var tds = colsD.map(function (wi) {
+                    var c = pds[String(wi)];
+                    if (!c) return '<td class="c mut">—</td>';
+                    var st = c.status_desvio || 'normal';
+                    var d = Number(c.desvio_pct || 0);
+                    var cls = st === 'muito_abaixo' ? 'cell-err' : (st === 'abaixo' ? 'cell-warn' : (st === 'muito_acima' ? 'cell-hi' : 'cell-norm'));
+                    var tag = (d > 0 ? '+' : '') + d.toFixed(0) + '%';
+                    return '<td class="c ' + cls + '"><b>' + fmtDur(c.tempo_medio_s) + '</b><div class="sm">' + tag + ' · ' + c.qtd_dias + 'x</div></td>';
+                }).join('');
+                return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + Number(s.pct_cobertura || 0).toFixed(1) + '%</div></td><td class="c bg-m"><b>' + fmtDur(s.tempo_efetivo_medio_s) + '</b></td>' + tds + '</tr>';
+            }).join('');
+
+            var medGerW = setSem.length ? setSem.reduce(function (a, s) { return a + Number(s.tempo_efetivo_medio_s || 0); }, 0) / setSem.length : 0;
+            var footW = colsD.map(function (wi) { return cDia[wi] ? ('<td class="c"><b>' + fmtDur(sDia[wi] / cDia[wi]) + '</b><div class="sm">' + cDia[wi] + ' set.</div></td>') : '<td class="c mut">—</td>'; }).join('');
+            corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsD.map(function (wi) { return '<th class="c">' + nomesD[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + trsW + '</tbody>' +
+                (setSem.length ? '<tfoot><tr><td><b>MÉDIA GERAL DOS SETORES</b></td><td class="c"><b>' + fmtDur(medGerW) + '</b></td>' + footW + '</tr></tfoot>' : '') + '</table></div>';
+        } else if (aba === 'jornada') {
+            var LP = 30000, LU = 37200;
+            var setJ = filtrarSetores();
+            var nomesDJ = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+            var nomesLJ = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+            function clsJ(v) { v = Number(v || 0); return v > LU ? 'urgencia' : (v >= LP ? 'hora_extra' : 'padrao'); }
+            function janC(c) { return c ? Number(c.duracao_janela_media_s != null ? c.duracao_janela_media_s : (c.tempo_medio_s || 0)) : 0; }
+            var temDomJ = setJ.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
+            var colsDJ = temDomJ ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+            var qUrg = 0, qExt = 0, sDJ = {}, cDJ = {};
+            setJ.forEach(function (s) {
+                var pds = s.por_dia_semana || {};
+                colsDJ.forEach(function (wi) {
+                    var c = pds[String(wi)];
+                    if (!c) return;
+                    var j = janC(c);
+                    sDJ[wi] = (sDJ[wi] || 0) + j;
+                    cDJ[wi] = (cDJ[wi] || 0) + 1;
+                    var st = clsJ(j);
+                    if (st === 'urgencia') qUrg++;
+                    else if (st === 'hora_extra') qExt++;
+                });
+            });
+            var minDJ = null, maxDJ = null;
+            colsDJ.forEach(function (wi) {
+                if (!cDJ[wi]) return;
+                var m = sDJ[wi] / cDJ[wi];
+                if (!minDJ || m < minDJ.med) minDJ = { idx: wi, med: m };
+                if (!maxDJ || m > maxDJ.med) maxDJ = { idx: wi, med: m };
+            });
+            var listJ = state.somenteAlertasJornada ? setJ.filter(function (s) {
+                var pds = s.por_dia_semana || {};
+                return colsDJ.some(function (wi) { var c = pds[String(wi)]; return c && clsJ(janC(c)) !== 'padrao'; });
+            }) : setJ;
+
+            corpoHtml += '<div class="pdf-kpis">' +
+                '<div class="pdf-kpi ' + (qUrg > 0 ? 'err-box' : (qExt > 0 ? 'warn-box' : 'ok-box')) + '"><div class="lbl">URGÊNCIA (> 10h20)</div><div class="val">' + qUrg + '</div><div class="sub">' + qExt + ' hora extra (08h20–10h20)</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">DIA MAIS CURTO (JORNADA)</div><div class="val">' + (minDJ ? fmtDur(minDJ.med) : '--') + '</div><div class="sub">' + (minDJ ? nomesLJ[minDJ.idx] : '') + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (JORNADA)</div><div class="val">' + (maxDJ ? fmtDur(maxDJ.med) : '--') + '</div><div class="sub">' + (maxDJ ? nomesLJ[maxDJ.idx] : '') + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listJ.length + '</div><div class="sub">de ' + setJ.length + ' setor(es)</div></div>' +
+                '</div>';
+
+            corpoHtml += '<div class="pdf-leg"><span><i class="sw sw-norm"></i> Padrão (&lt; 08h20)</span><span><i class="sw sw-warn"></i> Hora Extra / Preocupante (08h20 a 10h20)</span><span><i class="sw sw-err"></i> Urgência (&gt; 10h20)</span></div>';
+
+            var trsJ = listJ.map(function (s) {
+                var pds = s.por_dia_semana || {};
+                var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
+                var stM = clsJ(s.duracao_janela_s);
+                var clsM = stM === 'urgencia' ? 'cell-err' : (stM === 'hora_extra' ? 'cell-warn' : 'bg-m');
+                var tds = colsDJ.map(function (wi) {
+                    var c = pds[String(wi)];
+                    if (!c) return '<td class="c mut">—</td>';
+                    var j = janC(c);
+                    var st = clsJ(j);
+                    var exc = Math.max(0, j - LP);
+                    var cls = st === 'urgencia' ? 'cell-err' : (st === 'hora_extra' ? 'cell-warn' : 'cell-norm');
+                    var ent = c.hora_inicio_media_hhmm || '--:--';
+                    var sai = c.hora_fim_media_hhmm || '--:--';
+                    return '<td class="c ' + cls + '"><b>' + fmtDur(j) + '</b><div class="sm">' + esc(ent) + '→' + esc(sai) + '</div><div class="sm">' + (exc > 0 ? ('+' + fmtDur(exc)) : 'Padrão') + ' · ' + c.qtd_dias + 'x</div></td>';
+                }).join('');
+                return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + esc(s.hora_inicio_hhmm || '--:--') + '→' + esc(s.hora_fim_hhmm || '--:--') + '</div></td><td class="c ' + clsM + '"><b>' + fmtDur(s.duracao_janela_s) + '</b></td>' + tds + '</tr>';
+            }).join('');
+
+            var medGerJ = setJ.length ? setJ.reduce(function (a, s) { return a + Number(s.duracao_janela_s || 0); }, 0) / setJ.length : 0;
+            var footJ = colsDJ.map(function (wi) {
+                if (!cDJ[wi]) return '<td class="c mut">—</td>';
+                var m = sDJ[wi] / cDJ[wi];
+                var st = clsJ(m);
+                var cor = st === 'urgencia' ? 'err' : (st === 'hora_extra' ? 'warn' : '');
+                return '<td class="c ' + cor + '"><b>' + fmtDur(m) + '</b><div class="sm">' + cDJ[wi] + ' set.</div></td>';
+            }).join('');
+            corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsDJ.map(function (wi) { return '<th class="c">' + nomesDJ[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + trsJ + '</tbody>' +
+                (setJ.length ? '<tfoot><tr><td><b>MÉDIA GERAL DE JORNADA</b></td><td class="c"><b>' + fmtDur(medGerJ) + '</b></td>' + footJ + '</tr></tfoot>' : '') + '</table></div>';
+        } else if (aba === 'caminhoes') {
+            var cams = ordenarLista(filtrarCaminhoes(), state.sortCam.col, state.sortCam.dir);
+            var totJor = cams.reduce(function (a, c) { return a + Number(c.jornada_total_s || 0); }, 0);
+            var totSet = cams.reduce(function (a, c) { return a + Number(c.tempo_setor_s || 0); }, 0);
+            var totTra = cams.reduce(function (a, c) { return a + Number(c.tempo_trajeto_s || 0); }, 0);
+            var totPeso = cams.reduce(function (a, c) { return a + Number(c.peso_total_kg || 0); }, 0);
+            corpoHtml += '<div class="pdf-kpis">' +
+                '<div class="pdf-kpi"><div class="lbl">CAMINHÕES LISTADOS</div><div class="val">' + cams.length + '</div><div class="sub">frota filtrada</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">JORNADA TOTAL</div><div class="val">' + fmtDur(totJor) + '</div><div class="sub">soma da frota</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">EFETIVO EM SETOR</div><div class="val ok">' + fmtDur(totSet) + '</div><div class="sub">Trajeto: ' + fmtDur(totTra) + '</div></div>' +
+                '<div class="pdf-kpi"><div class="lbl">PESO DESCARREGADO</div><div class="val">' + fmtPeso(totPeso) + '</div><div class="sub">' + (r.qtd_viagens_aterro || 0) + ' viagens aterro</div></div>' +
+                '</div>';
+
+            var trsC = cams.map(function (c) {
+                var turTxt = c.turno === 'AMBOS' ? '<span class="b diu">D</span> <span class="b not">N</span>' : (c.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>');
+                var opC = c.tempo_operacional_central_s != null ? c.tempo_operacional_central_s : (Number(c.tempo_setor_s || 0) + Number(c.tempo_trajeto_s || 0));
+                return '<tr>' +
+                    '<td><b>' + esc(c.placa) + '</b><div class="sm">' + esc(c.tipo_veiculo || '') + (isMes ? (' · ' + c.dias_ativos + 'd') : '') + '</div></td>' +
+                    '<td>' + turTxt + '</td>' +
+                    '<td>' + esc(c.motorista || '-') + '</td>' +
+                    '<td class="c">' + esc(c.saida_garagem_hhmm || '--:--') + ' → ' + esc(c.chegada_garagem_hhmm || '--:--') + '</td>' +
+                    '<td class="c"><b>' + fmtDur(c.jornada_total_s) + '</b>' + (isMes ? '<div class="sm">' + fmtDur(c.jornada_media_dia_s) + '/d</div>' : '') + '</td>' +
+                    '<td class="c">' + fmtDur(c.tempo_garagem_s) + '</td>' +
+                    '<td class="c ok"><b>' + fmtDur(c.tempo_setor_s) + '</b></td>' +
+                    '<td class="c blu"><b>' + fmtDur(c.tempo_trajeto_s) + '</b><div class="sm">D:' + fmtDur(c.tempo_trajeto_diurno_s) + ' N:' + fmtDur(c.tempo_trajeto_noturno_s) + '</div></td>' +
+                    '<td class="c warn"><b>' + fmtDur(c.tempo_aterro_s) + '</b><div class="sm">' + c.qtd_viagens_aterro + 'x · ' + fmtPeso(c.peso_total_kg) + '</div></td>' +
+                    '<td class="c"><b>' + fmtDur(opC) + '</b></td>' +
+                    '<td class="c"><b>' + c.pct_eficiencia_produtiva + '%</b></td>' +
+                    '<td class="c">' + c.km_rodado_total + ' km<div class="sm">Col: ' + c.km_coletado + ' km</div></td>' +
+                    '</tr>';
+            }).join('');
+            corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Caminhão</th><th>Turno</th><th>Motorista</th><th class="c">Saída → Chegada</th><th class="c">Jornada</th><th class="c">Garagem</th><th class="c">Em Setor</th><th class="c">Trajeto (D/N)</th><th class="c">Aterro</th><th class="c">Efet. + Traj.</th><th class="c">% Efic.</th><th class="c">Km</th></tr></thead><tbody>' + (trsC || '<tr><td colspan="12" class="c">Nenhum caminhão encontrado.</td></tr>') + '</tbody></table></div>';
+        } else if (aba === 'timeline') {
+            if (isMes) {
+                var evs = state.dados.evolucao_diaria || [];
+                var trsE = evs.map(function (ev) {
+                    var tdS = ev.tempo_trajeto_diurno_s != null ? ev.tempo_trajeto_diurno_s : ev.tempo_trajeto_s;
+                    var tnS = ev.tempo_trajeto_noturno_s || 0;
+                    return '<tr>' +
+                        '<td><b>' + esc(ev.data_fmt) + '</b> <span class="sm">(' + esc(ev.dia_semana) + ')</span></td>' +
+                        '<td class="c">' + ev.caminhoes_ativos + '</td>' +
+                        '<td class="c">' + ev.setores_executados + ' / ' + ev.setores_previstos + '</td>' +
+                        '<td class="c"><b>' + ev.pct_cobertura + '%</b></td>' +
+                        '<td class="c ok"><b>' + fmtDur(ev.tempo_setor_s) + '</b></td>' +
+                        '<td class="c blu">' + fmtDur(tdS) + ' / ' + fmtDur(tnS) + '</td>' +
+                        '<td class="c warn">' + fmtDur(ev.tempo_aterro_s) + ' (' + ev.viagens_aterro + 'x)</td>' +
+                        '<td class="c">' + fmtDur(ev.tempo_garagem_s) + '</td>' +
+                        '<td class="c">' + fmtDur(ev.duracao_media_setor_s) + '</td>' +
+                        '<td class="c">' + fmtPeso(ev.peso_total_kg) + '</td>' +
+                        '</tr>';
+                }).join('');
+                corpoHtml += '<div class="pdf-kpis">' +
+                    '<div class="pdf-kpi"><div class="lbl">DIAS OPERACIONAIS</div><div class="val">' + evs.length + '</div><div class="sub">no período</div></div>' +
+                    '<div class="pdf-kpi"><div class="lbl">TEMPO EM SETOR</div><div class="val ok">' + fmtDur(r.tempo_setor_total_s) + '</div><div class="sub">' + (r.pct_tempo_setor || 0) + '% da jornada</div></div>' +
+                    '<div class="pdf-kpi"><div class="lbl">TEMPO EM TRAJETO</div><div class="val blu">' + fmtDur(r.tempo_trajeto_total_s) + '</div><div class="sub">' + (r.pct_tempo_trajeto || 0) + '% da jornada</div></div>' +
+                    '<div class="pdf-kpi"><div class="lbl">PESO TOTAL</div><div class="val">' + fmtPeso(r.peso_total_kg) + '</div><div class="sub">' + (r.qtd_viagens_aterro || 0) + ' descargas</div></div>' +
+                    '</div>';
+                corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Dia</th><th class="c">Caminhões</th><th class="c">Setores</th><th class="c">% Cob.</th><th class="c">Em Setor</th><th class="c">Trajeto (D / N)</th><th class="c">Aterro</th><th class="c">Garagem</th><th class="c">Média/Setor</th><th class="c">Peso</th></tr></thead><tbody>' + (trsE || '<tr><td colspan="10" class="c">Sem registros diários.</td></tr>') + '</tbody></table></div>';
+            } else {
+                var boxGantt = $('ptTabContent');
+                var ganttWrap = boxGantt ? boxGantt.querySelector('.pt-gantt-wrap') : null;
+                corpoHtml += '<div class="pdf-leg"><span><i class="sw" style="background:' + COR_ESTADO.SETOR + '"></i> Em Setor</span><span><i class="sw" style="background:' + COR_ESTADO.TRAJETO_DIURNO + '"></i> Trajeto Diurno</span><span><i class="sw" style="background:' + COR_ESTADO.TRAJETO_NOTURNO + '"></i> Trajeto Noturno</span><span><i class="sw" style="background:' + COR_ESTADO.ATERRO + '"></i> Aterro</span><span><i class="sw" style="background:' + COR_ESTADO.GARAGEM + '"></i> Garagem</span></div>';
+                corpoHtml += '<div class="pdf-card">' + (ganttWrap ? ganttWrap.outerHTML : '<div class="c">Sem eventos Gantt.</div>') + '</div>';
+            }
+        } else if (aba === 'ciclo') {
+            var viagens = filtrarViagensAterro();
+            corpoHtml += '<div class="pdf-grid3">' +
+                '<div class="pdf-card"><h4>🏭 Operação na Garagem</h4>' +
+                '<div class="kv"><span>Tempo Total na Garagem</span><b>' + fmtDur(r.tempo_garagem_total_s) + '</b></div>' +
+                '<div class="kv"><span>Média por Caminhão / Dia</span><b>' + fmtDur(r.tempo_garagem_medio_caminhao_s) + '</b></div>' +
+                '<div class="kv"><span>Pré-Saída / Pós-Retorno</span><b>' + fmtDur(r.garagem_pre_saida_s) + ' / ' + fmtDur(r.garagem_pos_retorno_s) + '</b></div>' +
+                '<div class="kv"><span>Paradas Intermediárias</span><b>' + fmtDur(r.garagem_intermediaria_s) + '</b></div>' +
+                '<div class="kv"><span>Saída Média Diurno / Noturno</span><b>' + esc(r.hora_media_saida_diurno || '--:--') + ' / ' + esc(r.hora_media_saida_noturno || '--:--') + '</b></div>' +
+                '</div>' +
+                '<div class="pdf-card"><h4>🛣️ Decomposição dos Trajetos</h4>' +
+                '<div class="kv"><span>Total em Deslocamento</span><b class="blu">' + fmtDur(r.tempo_trajeto_total_s) + ' (' + (r.pct_tempo_trajeto || 0) + '%)</b></div>' +
+                '<div class="kv"><span>Trajeto Diurno / Noturno</span><b>' + fmtDur(r.tempo_trajeto_diurno_s) + ' / ' + fmtDur(r.tempo_trajeto_noturno_s) + '</b></div>' +
+                '<div class="kv"><span>Garagem → 1º Setor</span><b>' + fmtDur(r.trajeto_garagem_setor_s) + '</b></div>' +
+                '<div class="kv"><span>Setor ↔ Aterro (Ida / Volta)</span><b>' + fmtDur(r.trajeto_setor_aterro_s) + ' / ' + fmtDur(r.trajeto_aterro_setor_s) + '</b></div>' +
+                '<div class="kv"><span>Entre Setores / Retorno Garagem</span><b>' + fmtDur(r.trajeto_entre_setores_s) + ' / ' + fmtDur(r.trajeto_retorno_garagem_s) + '</b></div>' +
+                '</div>' +
+                '<div class="pdf-card"><h4>⚖️ Aterro & Balança</h4>' +
+                '<div class="kv"><span>Tempo Total no Aterro</span><b class="warn">' + fmtDur(r.tempo_aterro_total_s) + ' (' + (r.pct_tempo_aterro || 0) + '%)</b></div>' +
+                '<div class="kv"><span>Viagens / Descargas</span><b>' + (r.qtd_viagens_aterro || 0) + ' viagens</b></div>' +
+                '<div class="kv"><span>Tempo Médio por Descarga</span><b>' + fmtDurMin(r.tempo_medio_por_descarga_s) + '</b></div>' +
+                '<div class="kv"><span>Peso Total Descarregado</span><b>' + fmtPeso(r.peso_total_kg) + '</b></div>' +
+                '</div></div>';
+
+            var trsV = viagens.map(function (v) {
+                return '<tr>' +
+                    '<td>' + esc(v.data_fmt || r.data_formatada || '') + '</td>' +
+                    '<td><b>' + esc(v.placa) + '</b></td>' +
+                    '<td>' + esc(v.motorista || '-') + '</td>' +
+                    '<td>' + esc(v.setor_origem || '-') + '</td>' +
+                    '<td class="c blu">' + fmtDurMin(v.trajeto_ida_s) + '</td>' +
+                    '<td class="c">' + esc(v.chegada_hhmm) + ' → ' + esc(v.saida_hhmm) + '</td>' +
+                    '<td class="c warn"><b>' + fmtDurMin(v.duracao_s) + '</b></td>' +
+                    '<td class="c blu">' + fmtDurMin(v.trajeto_volta_s) + '</td>' +
+                    '<td>' + esc(v.destino_pos || '-') + '</td>' +
+                    '<td class="c">' + esc(v.ticket || '-') + '</td>' +
+                    '<td class="c"><b>' + fmtPeso(v.peso_kg) + '</b></td>' +
+                    '</tr>';
+            }).join('');
+            corpoHtml += '<div class="pdf-card"><h4>Registro Detalhado de Viagens ao Aterro (' + viagens.length + ')</h4><table><thead><tr><th>Data</th><th>Placa</th><th>Motorista</th><th>Origem</th><th class="c">Trajeto Ida</th><th class="c">Chegada → Saída</th><th class="c">Aterro</th><th class="c">Trajeto Volta</th><th>Destino Pós</th><th class="c">Ticket</th><th class="c">Peso</th></tr></thead><tbody>' + (trsV || '<tr><td colspan="11" class="c">Nenhuma descarga registrada.</td></tr>') + '</tbody></table></div>';
+        } else {
+            var ah = state.dados.atividade_horaria || [];
+            var destaques = state.dados.destaques || [];
+            var trsH = ah.slice(0, 24).map(function (h) {
+                var td = h.em_trajeto_diurno_min != null ? h.em_trajeto_diurno_min : h.em_trajeto_min;
+                var tn = Number(h.em_trajeto_noturno_min || 0);
+                var tot = Math.round(h.em_setor_min + td + tn + h.em_aterro_min + h.em_garagem_min);
+                return '<tr><td class="c"><b>' + esc(h.hora_rotulo) + '</b></td><td class="c ok">' + Math.round(h.em_setor_min) + ' min</td><td class="c blu">' + Math.round(td) + ' min</td><td class="c">' + Math.round(tn) + ' min</td><td class="c warn">' + Math.round(h.em_aterro_min) + ' min</td><td class="c">' + Math.round(h.em_garagem_min) + ' min</td><td class="c"><b>' + tot + ' min</b></td></tr>';
+            }).join('');
+            var insCards = destaques.map(function (ins) {
+                return '<div class="pdf-ins"><b>' + esc(ins.titulo) + '</b><p>' + esc(ins.texto) + '</p></div>';
+            }).join('');
+            corpoHtml += '<div class="pdf-card"><h4>Diagnóstico Operacional Automático & Destaques</h4><div class="pdf-ins-grid">' + (insCards || '<div class="mut">Sem destaques no período.</div>') + '</div></div>';
+            corpoHtml += '<div class="pdf-card"><h4>Ocupação Horária da Frota (Minutos acumulados por hora)</h4><table><thead><tr><th class="c">Hora</th><th class="c">Em Setor</th><th class="c">Trajeto Diurno</th><th class="c">Trajeto Noturno</th><th class="c">Aterro</th><th class="c">Garagem</th><th class="c">Total</th></tr></thead><tbody>' + trsH + '</tbody></table></div>';
+        }
+
+        var logoUrl = window.location.origin + '/static/logo-locar.png';
+        var docHtml = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>' + esc(metaAba.titulo + ' — ' + cidadeNome + ' (' + periodoTxt + ')') + '</title>' +
+            '<style>' +
+            '@page { size: A4 landscape; margin: 10mm 11mm; }' +
+            '* { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }' +
+            'body { margin: 0; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #0F172A; background: #F8FAFC; font-size: 10px; line-height: 1.35; }' +
+            '.pdf-toolbar { position: sticky; top: 0; z-index: 50; background: #0F172A; color: #fff; padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; }' +
+            '.pdf-toolbar button { background: #0F766E; color: #fff; border: none; border-radius: 7px; padding: 7px 14px; font-weight: 700; font-size: 12px; cursor: pointer; }' +
+            '.pdf-toolbar button:hover { background: #115E59; }' +
+            '.pdf-page { max-width: 1120px; margin: 14px auto; background: #FFFFFF; padding: 18px 22px; border-radius: 10px; box-shadow: 0 2px 12px rgba(15,23,42,.08); }' +
+            '.pdf-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; border-bottom: 2px solid #0F766E; padding-bottom: 10px; margin-bottom: 12px; }' +
+            '.pdf-head-left { display: flex; align-items: center; gap: 12px; }' +
+            '.pdf-head img { height: 30px; width: auto; }' +
+            '.pdf-eyebrow { font-size: 9px; font-weight: 800; letter-spacing: .1em; color: #0F766E; text-transform: uppercase; }' +
+            '.pdf-title { font-size: 17px; font-weight: 800; color: #0F172A; margin: 2px 0; }' +
+            '.pdf-sub { font-size: 10px; color: #64748B; }' +
+            '.pdf-meta { text-align: right; font-size: 9.5px; color: #334155; line-height: 1.45; }' +
+            '.pdf-kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 10px; }' +
+            '.pdf-kpi { background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 3.5px solid #0F766E; border-radius: 7px; padding: 7px 10px; }' +
+            '.pdf-kpi.err-box { background: #FEF2F2; border-color: #FECACA; border-left-color: #DC2626; }' +
+            '.pdf-kpi.warn-box { background: #FFFBEB; border-color: #FDE68A; border-left-color: #D97706; }' +
+            '.pdf-kpi.ok-box { background: #F0FDF4; border-color: #BBF7D0; border-left-color: #16A34A; }' +
+            '.pdf-kpi .lbl { font-size: 8px; font-weight: 800; color: #64748B; letter-spacing: .05em; }' +
+            '.pdf-kpi .val { font-size: 15px; font-weight: 800; color: #0F172A; margin: 1px 0; }' +
+            '.pdf-kpi .sub { font-size: 8.5px; color: #64748B; }' +
+            '.pdf-leg { display: flex; gap: 14px; flex-wrap: wrap; font-size: 9px; color: #475569; margin-bottom: 8px; align-items: center; }' +
+            '.pdf-leg span { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }' +
+            '.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; border: 1px solid #CBD5E1; }' +
+            '.sw-norm { background: #FFFFFF; } .sw-warn { background: #FEF3C7; border-color: #F59E0B; } .sw-err { background: #FEE2E2; border-color: #DC2626; } .sw-hi { background: #DBEAFE; border-color: #2563EB; }' +
+            '.pdf-card { background: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }' +
+            '.pdf-card h4 { margin: 0 0 8px 0; font-size: 11px; color: #0F172A; }' +
+            'table { width: 100%; border-collapse: collapse; font-size: 9px; }' +
+            'thead { display: table-header-group; } tfoot { display: table-row-group; }' +
+            'tr { break-inside: avoid; page-break-inside: avoid; }' +
+            'th { background: #0F766E; color: #FFFFFF; font-weight: 700; text-align: left; padding: 5px 6px; border: 1px solid #0D5E58; white-space: nowrap; }' +
+            'td { padding: 4.5px 6px; border: 1px solid #E2E8F0; vertical-align: middle; }' +
+            'tbody tr:nth-child(even) { background: #F8FAFC; }' +
+            'tfoot td { background: #ECFDF5; border-top: 2px solid #0F766E; font-weight: 700; }' +
+            '.c { text-align: center; } .sm { font-size: 7.8px; color: #64748B; } .mut { color: #94A3B8; }' +
+            '.ok { color: #059669; } .blu { color: #2563EB; } .warn { color: #B45309; } .err { color: #B91C1C; } .bg-m { background: #F1F5F9 !important; }' +
+            '.cell-norm { background: #FFFFFF !important; color: #0F766E; } .cell-warn { background: #FFFBEB !important; color: #B45309; } .cell-err { background: #FEF2F2 !important; color: #B91C1C; } .cell-hi { background: #EFF6FF !important; color: #1D4ED8; }' +
+            '.b { display: inline-block; padding: 1px 5px; border-radius: 4px; font-size: 7.8px; font-weight: 700; }' +
+            '.b.ok { background: #DCFCE7; color: #166534; } .b.warn { background: #FEF3C7; color: #92400E; } .b.err { background: #FEE2E2; color: #991B1B; } .b.diu { background: #FEF9C3; color: #854D0E; } .b.not { background: #E0E7FF; color: #3730A3; }' +
+            '.pdf-grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }' +
+            '.kv { display: flex; justify-content: space-between; padding: 3.5px 0; border-bottom: 1px dashed #E2E8F0; font-size: 9px; }' +
+            '.kv:last-child { border-bottom: none; }' +
+            '.pdf-ins-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }' +
+            '.pdf-ins { background: #F8FAFC; border: 1px solid #E2E8F0; border-left: 3px solid #0F766E; border-radius: 6px; padding: 7px 9px; }' +
+            '.pdf-ins b { font-size: 9.5px; color: #0F172A; display: block; margin-bottom: 2px; }' +
+            '.pdf-ins p { margin: 0; font-size: 8.8px; color: #475569; }' +
+            '.pt-gantt-wrap { display: flex; flex-direction: column; gap: 4px; }' +
+            '.pt-gantt-ruler { display: flex; align-items: center; margin-bottom: 4px; }' +
+            '.pt-gantt-ruler-ticks { flex: 1; display: flex; justify-content: space-between; font-size: 8px; color: #64748B; padding-left: 96px; }' +
+            '.pt-gantt-row { display: flex; align-items: center; gap: 6px; }' +
+            '.pt-gantt-label { width: 90px; font-weight: 700; font-size: 8.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }' +
+            '.pt-gantt-track { flex: 1; height: 14px; background: #F1F5F9; border-radius: 3px; position: relative; overflow: hidden; }' +
+            '.pt-gantt-blk { position: absolute; top: 0; bottom: 0; }' +
+            '.pt-gantt-summary { width: 98px; text-align: right; font-size: 8px; color: #475569; }' +
+            '.pdf-foot { display: flex; justify-content: space-between; border-top: 1px solid #E2E8F0; padding-top: 6px; margin-top: 8px; font-size: 8.5px; color: #64748B; }' +
+            '@media print { body { background: #FFFFFF; } .pdf-toolbar { display: none !important; } .pdf-page { margin: 0; padding: 0; box-shadow: none; max-width: none; border-radius: 0; } }' +
+            '</style></head><body>' +
+            '<div class="pdf-toolbar"><span>📄 Pré-visualização de PDF — <b>' + esc(metaAba.titulo) + '</b> (' + esc(cidadeNome) + ')</span><button type="button" onclick="window.print()">🖨️ Salvar / Imprimir PDF</button></div>' +
+            '<div class="pdf-page">' +
+            '  <div class="pdf-head">' +
+            '    <div class="pdf-head-left">' +
+            '      <img src="' + logoUrl + '" alt="Locar" onerror="this.style.display=\'none\'">' +
+            '      <div>' +
+            '        <div class="pdf-eyebrow">Painel Completo de Tempos &amp; Operação · Locar Saneamento Ambiental</div>' +
+            '        <div class="pdf-title">' + esc(metaAba.titulo) + '</div>' +
+            '        <div class="pdf-sub">' + esc(metaAba.sub) + '</div>' +
+            '      </div>' +
+            '    </div>' +
+            '    <div class="pdf-meta">' +
+            '      <div><b>Município:</b> ' + esc(cidadeNome) + '</div>' +
+            '      <div><b>Período:</b> ' + esc(periodoTxt) + '</div>' +
+            '      <div><b>Filtros:</b> ' + esc(filtrosResumo) + '</div>' +
+            '      <div><b>Fonte:</b> API ' + platNome + ' · Gerado em ' + esc(geradoEm) + '</div>' +
+            '    </div>' +
+            '  </div>' +
+            corpoHtml +
+            '  <div class="pdf-foot"><span>Sistema LC · Relatório Individual (' + esc(metaAba.titulo) + ')</span><span>' + esc(cidadeNome) + ' · ' + esc(periodoTxt) + '</span></div>' +
+            '</div>' +
+            '<script>window.addEventListener("load", function(){ setTimeout(function(){ window.print(); }, 350); });</script>' +
+            '</body></html>';
+
+        var win = window.open('', '_blank');
+        if (!win) {
+            alert('O navegador bloqueou a abertura da janela de PDF. Permita pop-ups para este site e tente novamente.');
+            return;
+        }
+        win.document.open();
+        win.document.write(docHtml);
+        win.document.close();
     }
 
     function renderAbaSemana(box) {
@@ -907,6 +1353,7 @@
                 carregarDados(false);
             });
         });
+        injetarBotaoPdfAba(box);
     }
 
     function renderAbaJornada(box) {
@@ -1202,6 +1649,7 @@
                 carregarDados(false);
             });
         });
+        injetarBotaoPdfAba(box);
     }
 
     function renderAbaSetores(box) {
@@ -1300,6 +1748,7 @@
                 renderAbaSetores(box);
             });
         });
+        injetarBotaoPdfAba(box);
     }
 
     function renderAbaCaminhoes(box) {
@@ -1411,6 +1860,7 @@
                 renderAbaCaminhoes(box);
             });
         });
+        injetarBotaoPdfAba(box);
     }
 
     function renderAbaTimeline(box) {
@@ -1553,6 +2003,7 @@
 
         $('ptGanttCamBtn').addEventListener('click', function () { state.ganttModo = 'caminhao'; renderAbaTimeline(box); });
         $('ptGanttSetBtn').addEventListener('click', function () { state.ganttModo = 'setor'; renderAbaTimeline(box); });
+        injetarBotaoPdfAba(box);
     }
 
     function renderAbaCiclo(box) {

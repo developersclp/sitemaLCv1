@@ -763,6 +763,26 @@
     color: #FFFFFF;
     box-shadow: 0 1px 3px rgba(15, 118, 110, 0.25);
 }
+.pt-btn-pdf {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 12px;
+    border-radius: 7px;
+    border: 1px solid #0F766E;
+    background: #0F766E;
+    color: #FFFFFF;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    white-space: nowrap;
+}
+.pt-btn-pdf:hover {
+    background: #0D5E58;
+    border-color: #0D5E58;
+    box-shadow: 0 2px 5px rgba(15, 118, 110, 0.28);
+}
 .pt-btn-alert-on {
     background: #DC2626 !important;
     color: #FFFFFF !important;
