@@ -129,6 +129,7 @@
             '  <div class="pt-topbar-actions">',
             '    <button type="button" class="pt-btn" id="ptBtnVoltarMes" style="display:none;background:#EFF6FF;color:#1D4ED8;border-color:#BFDBFE;">⬅ Voltar ao Mês</button>',
             '    <button type="button" class="pt-btn" id="ptBtnAtualizar">🔄 Atualizar</button>',
+            '    <button type="button" class="pt-btn pt-btn-pdf-all" id="ptBtnPdfTodasCidades" title="Baixar PDF mensal consolidado de todas as cidades (Tempo Médio + Tempo de Jornada)">📚 PDF Todas Cidades</button>',
             '    <button type="button" class="pt-btn pt-btn-excel" id="ptBtnExportarExcel" disabled>📥 Exportar Excel (.xlsx)</button>',
             '    <button type="button" class="pt-btn pt-btn-close" id="ptBtnFechar">✕ Voltar ao Mapa</button>',
             '  </div>',
@@ -186,6 +187,7 @@
     function bindEventosPainel() {
         $('ptBtnFechar').addEventListener('click', fecharPainel);
         $('ptBtnAtualizar').addEventListener('click', function () { carregarDados(true); });
+        $('ptBtnPdfTodasCidades').addEventListener('click', function () { abrirModalPdfTodasCidades(); });
         $('ptBtnConsultar').addEventListener('click', function () { state.mesBackup = null; $('ptBtnVoltarMes').style.display = 'none'; carregarDados(false); });
         $('ptBtnExportarExcel').addEventListener('click', exportarExcel);
         $('ptBtnVoltarMes').addEventListener('click', function () {
@@ -265,10 +267,12 @@
             lockPill.style.display = 'inline-flex';
             lockPill.textContent = '🔒 Cidade Exclusiva: ' + nomeCidade(state.cidade);
             $('ptBtnAtualizar').style.display = 'none';
+            if ($('ptBtnPdfTodasCidades')) $('ptBtnPdfTodasCidades').style.display = 'none';
         } else {
             lockPill.style.display = 'none';
             wrapCid.style.display = 'flex';
             $('ptBtnAtualizar').style.display = 'inline-flex';
+            if ($('ptBtnPdfTodasCidades')) $('ptBtnPdfTodasCidades').style.display = 'inline-flex';
             if (selCid.options.length === 0) {
                 var lc = window.__SISTEMA_LC__;
                 var mapa = (lc && lc.getCidadesMapa && lc.getCidadesMapa()) || {};
@@ -658,9 +662,24 @@
                 ev.stopPropagation();
                 exportarPdfAba(state.abaAtiva);
             });
+
+            var btnPdfAll = null;
+            if (!getAuthInfo().isShared && (state.abaAtiva === 'semana' || state.abaAtiva === 'jornada')) {
+                btnPdfAll = document.createElement('button');
+                btnPdfAll.type = 'button';
+                btnPdfAll.className = 'pt-btn-pdf pt-btn-pdf-all-inline';
+                btnPdfAll.innerHTML = '📚 PDF Todas Cidades (Médio + Jornada)';
+                btnPdfAll.title = 'Baixar PDF mensal consolidado de todas as cidades com Tempo Médio × Dia da Semana e Tempo de Jornada';
+                btnPdfAll.addEventListener('click', function (ev) {
+                    ev.stopPropagation();
+                    abrirModalPdfTodasCidades();
+                });
+            }
+
             var rightWrap = firstHead.querySelector('div[style*="display:flex"], .pt-segmented');
             if (rightWrap && rightWrap.className.indexOf('pt-segmented') < 0) {
                 rightWrap.appendChild(btnPdf);
+                if (btnPdfAll) rightWrap.appendChild(btnPdfAll);
             } else {
                 var holder = document.createElement('div');
                 holder.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
@@ -671,8 +690,154 @@
                     firstHead.appendChild(holder);
                 }
                 holder.appendChild(btnPdf);
+                if (btnPdfAll) holder.appendChild(btnPdfAll);
             }
         }
+    }
+
+    function gerarSecaoPdfSemana(setSem, opts) {
+        opts = opts || {};
+        var nomesD = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+        var nomesL = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+        var temDom = setSem.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
+        var colsD = temDom ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+        var qMA = 0, qAb = 0, sDia = {}, cDia = {};
+        setSem.forEach(function (s) {
+            var pds = s.por_dia_semana || {};
+            colsD.forEach(function (wi) {
+                var c = pds[String(wi)];
+                if (!c) return;
+                sDia[wi] = (sDia[wi] || 0) + Number(c.tempo_medio_s || 0);
+                cDia[wi] = (cDia[wi] || 0) + 1;
+                if (c.status_desvio === 'muito_abaixo') qMA++;
+                else if (c.status_desvio === 'abaixo') qAb++;
+            });
+        });
+        var minD = null, maxD = null;
+        colsD.forEach(function (wi) {
+            if (!cDia[wi]) return;
+            var m = sDia[wi] / cDia[wi];
+            if (!minD || m < minD.med) minD = { idx: wi, med: m };
+            if (!maxD || m > maxD.med) maxD = { idx: wi, med: m };
+        });
+        var listSem = opts.somenteAlertas ? setSem.filter(function (s) {
+            var pds = s.por_dia_semana || {};
+            return colsD.some(function (wi) { var c = pds[String(wi)]; return c && (c.status_desvio === 'muito_abaixo' || c.status_desvio === 'abaixo'); });
+        }) : setSem;
+
+        var html = '<div class="pdf-kpis">' +
+            '<div class="pdf-kpi ' + (qMA > 0 ? 'err-box' : 'ok-box') + '"><div class="lbl">MUITO ABAIXO (≤ -20%)</div><div class="val">' + qMA + '</div><div class="sub">' + qAb + ' moderado(s) (-10% a -20%)</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">DIA MAIS BAIXO (MÉDIA)</div><div class="val">' + (minD ? fmtDur(minD.med) : '--') + '</div><div class="sub">' + (minD ? nomesL[minD.idx] : '') + '</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (MÉDIA)</div><div class="val">' + (maxD ? fmtDur(maxD.med) : '--') + '</div><div class="sub">' + (maxD ? nomesL[maxD.idx] : '') + '</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listSem.length + '</div><div class="sub">de ' + setSem.length + ' setor(es)</div></div>' +
+            '</div>';
+
+        html += '<div class="pdf-leg"><span><i class="sw sw-err"></i> Muito abaixo (≤ -20%)</span><span><i class="sw sw-warn"></i> Abaixo (-10% a -20%)</span><span><i class="sw sw-norm"></i> Normal</span><span><i class="sw sw-hi"></i> Muito acima (≥ +20%)</span></div>';
+
+        var trsW = listSem.map(function (s) {
+            var pds = s.por_dia_semana || {};
+            var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
+            var tds = colsD.map(function (wi) {
+                var c = pds[String(wi)];
+                if (!c) return '<td class="c mut">—</td>';
+                var st = c.status_desvio || 'normal';
+                var d = Number(c.desvio_pct || 0);
+                var cls = st === 'muito_abaixo' ? 'cell-err' : (st === 'abaixo' ? 'cell-warn' : (st === 'muito_acima' ? 'cell-hi' : 'cell-norm'));
+                var tag = (d > 0 ? '+' : '') + d.toFixed(0) + '%';
+                return '<td class="c ' + cls + '"><b>' + fmtDur(c.tempo_medio_s) + '</b><div class="sm">' + tag + ' · ' + c.qtd_dias + 'x</div></td>';
+            }).join('');
+            return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + Number(s.pct_cobertura || 0).toFixed(1) + '%</div></td><td class="c bg-m"><b>' + fmtDur(s.tempo_efetivo_medio_s) + '</b></td>' + tds + '</tr>';
+        }).join('');
+
+        var medGerW = setSem.length ? setSem.reduce(function (a, s) { return a + Number(s.tempo_efetivo_medio_s || 0); }, 0) / setSem.length : 0;
+        var footW = colsD.map(function (wi) { return cDia[wi] ? ('<td class="c"><b>' + fmtDur(sDia[wi] / cDia[wi]) + '</b><div class="sm">' + cDia[wi] + ' set.</div></td>') : '<td class="c mut">—</td>'; }).join('');
+        html += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsD.map(function (wi) { return '<th class="c">' + nomesD[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + (trsW || '<tr><td colspan="' + (colsD.length + 2) + '" class="c mut">Nenhum setor com dados no período.</td></tr>') + '</tbody>' +
+            (setSem.length ? '<tfoot><tr><td><b>MÉDIA GERAL DOS SETORES</b></td><td class="c"><b>' + fmtDur(medGerW) + '</b></td>' + footW + '</tr></tfoot>' : '') + '</table></div>';
+
+        return {
+            html: html,
+            stats: { qMA: qMA, qAb: qAb, medGerW: medGerW, totalSetores: setSem.length }
+        };
+    }
+
+    function gerarSecaoPdfJornada(setJ, opts) {
+        opts = opts || {};
+        var LP = 30000, LU = 37200;
+        var nomesDJ = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+        var nomesLJ = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
+        function clsJ(v) { v = Number(v || 0); return v > LU ? 'urgencia' : (v >= LP ? 'hora_extra' : 'padrao'); }
+        function janC(c) { return c ? Number(c.duracao_janela_media_s != null ? c.duracao_janela_media_s : (c.tempo_medio_s || 0)) : 0; }
+        var temDomJ = setJ.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
+        var colsDJ = temDomJ ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
+        var qUrg = 0, qExt = 0, sDJ = {}, cDJ = {};
+        setJ.forEach(function (s) {
+            var pds = s.por_dia_semana || {};
+            colsDJ.forEach(function (wi) {
+                var c = pds[String(wi)];
+                if (!c) return;
+                var j = janC(c);
+                sDJ[wi] = (sDJ[wi] || 0) + j;
+                cDJ[wi] = (cDJ[wi] || 0) + 1;
+                var st = clsJ(j);
+                if (st === 'urgencia') qUrg++;
+                else if (st === 'hora_extra') qExt++;
+            });
+        });
+        var minDJ = null, maxDJ = null;
+        colsDJ.forEach(function (wi) {
+            if (!cDJ[wi]) return;
+            var m = sDJ[wi] / cDJ[wi];
+            if (!minDJ || m < minDJ.med) minDJ = { idx: wi, med: m };
+            if (!maxDJ || m > maxDJ.med) maxDJ = { idx: wi, med: m };
+        });
+        var listJ = opts.somenteAlertas ? setJ.filter(function (s) {
+            var pds = s.por_dia_semana || {};
+            return colsDJ.some(function (wi) { var c = pds[String(wi)]; return c && clsJ(janC(c)) !== 'padrao'; });
+        }) : setJ;
+
+        var html = '<div class="pdf-kpis">' +
+            '<div class="pdf-kpi ' + (qUrg > 0 ? 'err-box' : (qExt > 0 ? 'warn-box' : 'ok-box')) + '"><div class="lbl">URGÊNCIA (> 10h20)</div><div class="val">' + qUrg + '</div><div class="sub">' + qExt + ' hora extra (08h20–10h20)</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">DIA MAIS CURTO (JORNADA)</div><div class="val">' + (minDJ ? fmtDur(minDJ.med) : '--') + '</div><div class="sub">' + (minDJ ? nomesLJ[minDJ.idx] : '') + '</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (JORNADA)</div><div class="val">' + (maxDJ ? fmtDur(maxDJ.med) : '--') + '</div><div class="sub">' + (maxDJ ? nomesLJ[maxDJ.idx] : '') + '</div></div>' +
+            '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listJ.length + '</div><div class="sub">de ' + setJ.length + ' setor(es)</div></div>' +
+            '</div>';
+
+        html += '<div class="pdf-leg"><span><i class="sw sw-norm"></i> Padrão (&lt; 08h20)</span><span><i class="sw sw-warn"></i> Hora Extra / Preocupante (08h20 a 10h20)</span><span><i class="sw sw-err"></i> Urgência (&gt; 10h20)</span></div>';
+
+        var trsJ = listJ.map(function (s) {
+            var pds = s.por_dia_semana || {};
+            var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
+            var stM = clsJ(s.duracao_janela_s);
+            var clsM = stM === 'urgencia' ? 'cell-err' : (stM === 'hora_extra' ? 'cell-warn' : 'bg-m');
+            var tds = colsDJ.map(function (wi) {
+                var c = pds[String(wi)];
+                if (!c) return '<td class="c mut">—</td>';
+                var j = janC(c);
+                var st = clsJ(j);
+                var exc = Math.max(0, j - LP);
+                var cls = st === 'urgencia' ? 'cell-err' : (st === 'hora_extra' ? 'cell-warn' : 'cell-norm');
+                var ent = c.hora_inicio_media_hhmm || '--:--';
+                var sai = c.hora_fim_media_hhmm || '--:--';
+                return '<td class="c ' + cls + '"><b>' + fmtDur(j) + '</b><div class="sm">' + esc(ent) + '→' + esc(sai) + '</div><div class="sm">' + (exc > 0 ? ('+' + fmtDur(exc)) : 'Padrão') + ' · ' + c.qtd_dias + 'x</div></td>';
+            }).join('');
+            return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + esc(s.hora_inicio_hhmm || '--:--') + '→' + esc(s.hora_fim_hhmm || '--:--') + '</div></td><td class="c ' + clsM + '"><b>' + fmtDur(s.duracao_janela_s) + '</b></td>' + tds + '</tr>';
+        }).join('');
+
+        var medGerJ = setJ.length ? setJ.reduce(function (a, s) { return a + Number(s.duracao_janela_s || 0); }, 0) / setJ.length : 0;
+        var footJ = colsDJ.map(function (wi) {
+            if (!cDJ[wi]) return '<td class="c mut">—</td>';
+            var m = sDJ[wi] / cDJ[wi];
+            var st = clsJ(m);
+            var cor = st === 'urgencia' ? 'err' : (st === 'hora_extra' ? 'warn' : '');
+            return '<td class="c ' + cor + '"><b>' + fmtDur(m) + '</b><div class="sm">' + cDJ[wi] + ' set.</div></td>';
+        }).join('');
+        html += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsDJ.map(function (wi) { return '<th class="c">' + nomesDJ[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + (trsJ || '<tr><td colspan="' + (colsDJ.length + 2) + '" class="c mut">Nenhum setor com dados no período.</td></tr>') + '</tbody>' +
+            (setJ.length ? '<tfoot><tr><td><b>MÉDIA GERAL DE JORNADA</b></td><td class="c"><b>' + fmtDur(medGerJ) + '</b></td>' + footJ + '</tr></tfoot>' : '') + '</table></div>';
+
+        return {
+            html: html,
+            stats: { qUrg: qUrg, qExt: qExt, medGerJ: medGerJ, totalSetores: setJ.length }
+        };
     }
 
     function renderizarConteudoAba() {
@@ -757,136 +922,9 @@
                 '<th>Setor</th><th>Turno</th><th>Status</th><th class="c">Início → Fim</th><th class="c">Duração Janela</th><th class="c">' + (isMes ? 'Tempo Médio/Dia' : 'Tempo Efetivo') + '</th><th class="c">Interv. Ext.</th><th class="c">Mov. / Parado</th><th class="c">Cobertura</th><th class="c">Ritmo / Prod.</th><th>Caminhões</th>' +
                 '</tr></thead><tbody>' + (trsS || '<tr><td colspan="11" class="c">Nenhum setor encontrado.</td></tr>') + '</tbody></table></div>';
         } else if (aba === 'semana') {
-            var setSem = filtrarSetores();
-            var nomesD = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
-            var nomesL = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
-            var temDom = setSem.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
-            var colsD = temDom ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
-            var qMA = 0, qAb = 0, sDia = {}, cDia = {};
-            setSem.forEach(function (s) {
-                var pds = s.por_dia_semana || {};
-                colsD.forEach(function (wi) {
-                    var c = pds[String(wi)];
-                    if (!c) return;
-                    sDia[wi] = (sDia[wi] || 0) + Number(c.tempo_medio_s || 0);
-                    cDia[wi] = (cDia[wi] || 0) + 1;
-                    if (c.status_desvio === 'muito_abaixo') qMA++;
-                    else if (c.status_desvio === 'abaixo') qAb++;
-                });
-            });
-            var minD = null, maxD = null;
-            colsD.forEach(function (wi) {
-                if (!cDia[wi]) return;
-                var m = sDia[wi] / cDia[wi];
-                if (!minD || m < minD.med) minD = { idx: wi, med: m };
-                if (!maxD || m > maxD.med) maxD = { idx: wi, med: m };
-            });
-            var listSem = state.somenteAlertasSemana ? setSem.filter(function (s) {
-                var pds = s.por_dia_semana || {};
-                return colsD.some(function (wi) { var c = pds[String(wi)]; return c && (c.status_desvio === 'muito_abaixo' || c.status_desvio === 'abaixo'); });
-            }) : setSem;
-
-            corpoHtml += '<div class="pdf-kpis">' +
-                '<div class="pdf-kpi ' + (qMA > 0 ? 'err-box' : 'ok-box') + '"><div class="lbl">MUITO ABAIXO (≤ -20%)</div><div class="val">' + qMA + '</div><div class="sub">' + qAb + ' moderado(s) (-10% a -20%)</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">DIA MAIS BAIXO (MÉDIA)</div><div class="val">' + (minD ? fmtDur(minD.med) : '--') + '</div><div class="sub">' + (minD ? nomesL[minD.idx] : '') + '</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (MÉDIA)</div><div class="val">' + (maxD ? fmtDur(maxD.med) : '--') + '</div><div class="sub">' + (maxD ? nomesL[maxD.idx] : '') + '</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listSem.length + '</div><div class="sub">de ' + setSem.length + ' setor(es)</div></div>' +
-                '</div>';
-
-            corpoHtml += '<div class="pdf-leg"><span><i class="sw sw-err"></i> Muito abaixo (≤ -20%)</span><span><i class="sw sw-warn"></i> Abaixo (-10% a -20%)</span><span><i class="sw sw-norm"></i> Normal</span><span><i class="sw sw-hi"></i> Muito acima (≥ +20%)</span></div>';
-
-            var trsW = listSem.map(function (s) {
-                var pds = s.por_dia_semana || {};
-                var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
-                var tds = colsD.map(function (wi) {
-                    var c = pds[String(wi)];
-                    if (!c) return '<td class="c mut">—</td>';
-                    var st = c.status_desvio || 'normal';
-                    var d = Number(c.desvio_pct || 0);
-                    var cls = st === 'muito_abaixo' ? 'cell-err' : (st === 'abaixo' ? 'cell-warn' : (st === 'muito_acima' ? 'cell-hi' : 'cell-norm'));
-                    var tag = (d > 0 ? '+' : '') + d.toFixed(0) + '%';
-                    return '<td class="c ' + cls + '"><b>' + fmtDur(c.tempo_medio_s) + '</b><div class="sm">' + tag + ' · ' + c.qtd_dias + 'x</div></td>';
-                }).join('');
-                return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + Number(s.pct_cobertura || 0).toFixed(1) + '%</div></td><td class="c bg-m"><b>' + fmtDur(s.tempo_efetivo_medio_s) + '</b></td>' + tds + '</tr>';
-            }).join('');
-
-            var medGerW = setSem.length ? setSem.reduce(function (a, s) { return a + Number(s.tempo_efetivo_medio_s || 0); }, 0) / setSem.length : 0;
-            var footW = colsD.map(function (wi) { return cDia[wi] ? ('<td class="c"><b>' + fmtDur(sDia[wi] / cDia[wi]) + '</b><div class="sm">' + cDia[wi] + ' set.</div></td>') : '<td class="c mut">—</td>'; }).join('');
-            corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsD.map(function (wi) { return '<th class="c">' + nomesD[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + trsW + '</tbody>' +
-                (setSem.length ? '<tfoot><tr><td><b>MÉDIA GERAL DOS SETORES</b></td><td class="c"><b>' + fmtDur(medGerW) + '</b></td>' + footW + '</tr></tfoot>' : '') + '</table></div>';
+            corpoHtml += gerarSecaoPdfSemana(filtrarSetores(), { somenteAlertas: state.somenteAlertasSemana }).html;
         } else if (aba === 'jornada') {
-            var LP = 30000, LU = 37200;
-            var setJ = filtrarSetores();
-            var nomesDJ = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
-            var nomesLJ = ['Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado', 'Domingo'];
-            function clsJ(v) { v = Number(v || 0); return v > LU ? 'urgencia' : (v >= LP ? 'hora_extra' : 'padrao'); }
-            function janC(c) { return c ? Number(c.duracao_janela_media_s != null ? c.duracao_janela_media_s : (c.tempo_medio_s || 0)) : 0; }
-            var temDomJ = setJ.some(function (s) { return s.por_dia_semana && s.por_dia_semana['6']; });
-            var colsDJ = temDomJ ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5];
-            var qUrg = 0, qExt = 0, sDJ = {}, cDJ = {};
-            setJ.forEach(function (s) {
-                var pds = s.por_dia_semana || {};
-                colsDJ.forEach(function (wi) {
-                    var c = pds[String(wi)];
-                    if (!c) return;
-                    var j = janC(c);
-                    sDJ[wi] = (sDJ[wi] || 0) + j;
-                    cDJ[wi] = (cDJ[wi] || 0) + 1;
-                    var st = clsJ(j);
-                    if (st === 'urgencia') qUrg++;
-                    else if (st === 'hora_extra') qExt++;
-                });
-            });
-            var minDJ = null, maxDJ = null;
-            colsDJ.forEach(function (wi) {
-                if (!cDJ[wi]) return;
-                var m = sDJ[wi] / cDJ[wi];
-                if (!minDJ || m < minDJ.med) minDJ = { idx: wi, med: m };
-                if (!maxDJ || m > maxDJ.med) maxDJ = { idx: wi, med: m };
-            });
-            var listJ = state.somenteAlertasJornada ? setJ.filter(function (s) {
-                var pds = s.por_dia_semana || {};
-                return colsDJ.some(function (wi) { var c = pds[String(wi)]; return c && clsJ(janC(c)) !== 'padrao'; });
-            }) : setJ;
-
-            corpoHtml += '<div class="pdf-kpis">' +
-                '<div class="pdf-kpi ' + (qUrg > 0 ? 'err-box' : (qExt > 0 ? 'warn-box' : 'ok-box')) + '"><div class="lbl">URGÊNCIA (> 10h20)</div><div class="val">' + qUrg + '</div><div class="sub">' + qExt + ' hora extra (08h20–10h20)</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">DIA MAIS CURTO (JORNADA)</div><div class="val">' + (minDJ ? fmtDur(minDJ.med) : '--') + '</div><div class="sub">' + (minDJ ? nomesLJ[minDJ.idx] : '') + '</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">DIA MAIS LONGO (JORNADA)</div><div class="val">' + (maxDJ ? fmtDur(maxDJ.med) : '--') + '</div><div class="sub">' + (maxDJ ? nomesLJ[maxDJ.idx] : '') + '</div></div>' +
-                '<div class="pdf-kpi"><div class="lbl">SETORES EXIBIDOS</div><div class="val">' + listJ.length + '</div><div class="sub">de ' + setJ.length + ' setor(es)</div></div>' +
-                '</div>';
-
-            corpoHtml += '<div class="pdf-leg"><span><i class="sw sw-norm"></i> Padrão (&lt; 08h20)</span><span><i class="sw sw-warn"></i> Hora Extra / Preocupante (08h20 a 10h20)</span><span><i class="sw sw-err"></i> Urgência (&gt; 10h20)</span></div>';
-
-            var trsJ = listJ.map(function (s) {
-                var pds = s.por_dia_semana || {};
-                var turTxt = s.turno === 'NOTURNO' ? '<span class="b not">Noturno</span>' : '<span class="b diu">Diurno</span>';
-                var stM = clsJ(s.duracao_janela_s);
-                var clsM = stM === 'urgencia' ? 'cell-err' : (stM === 'hora_extra' ? 'cell-warn' : 'bg-m');
-                var tds = colsDJ.map(function (wi) {
-                    var c = pds[String(wi)];
-                    if (!c) return '<td class="c mut">—</td>';
-                    var j = janC(c);
-                    var st = clsJ(j);
-                    var exc = Math.max(0, j - LP);
-                    var cls = st === 'urgencia' ? 'cell-err' : (st === 'hora_extra' ? 'cell-warn' : 'cell-norm');
-                    var ent = c.hora_inicio_media_hhmm || '--:--';
-                    var sai = c.hora_fim_media_hhmm || '--:--';
-                    return '<td class="c ' + cls + '"><b>' + fmtDur(j) + '</b><div class="sm">' + esc(ent) + '→' + esc(sai) + '</div><div class="sm">' + (exc > 0 ? ('+' + fmtDur(exc)) : 'Padrão') + ' · ' + c.qtd_dias + 'x</div></td>';
-                }).join('');
-                return '<tr><td><b>' + esc(s.codigo) + '</b> ' + turTxt + '<div class="sm">' + (s.dias_executados || 0) + '/' + (s.dias_previstos || 0) + 'd · ' + esc(s.hora_inicio_hhmm || '--:--') + '→' + esc(s.hora_fim_hhmm || '--:--') + '</div></td><td class="c ' + clsM + '"><b>' + fmtDur(s.duracao_janela_s) + '</b></td>' + tds + '</tr>';
-            }).join('');
-
-            var medGerJ = setJ.length ? setJ.reduce(function (a, s) { return a + Number(s.duracao_janela_s || 0); }, 0) / setJ.length : 0;
-            var footJ = colsDJ.map(function (wi) {
-                if (!cDJ[wi]) return '<td class="c mut">—</td>';
-                var m = sDJ[wi] / cDJ[wi];
-                var st = clsJ(m);
-                var cor = st === 'urgencia' ? 'err' : (st === 'hora_extra' ? 'warn' : '');
-                return '<td class="c ' + cor + '"><b>' + fmtDur(m) + '</b><div class="sm">' + cDJ[wi] + ' set.</div></td>';
-            }).join('');
-            corpoHtml += '<div class="pdf-card"><table><thead><tr><th>Setor</th><th class="c">Média Mês</th>' + colsDJ.map(function (wi) { return '<th class="c">' + nomesDJ[wi] + '</th>'; }).join('') + '</tr></thead><tbody>' + trsJ + '</tbody>' +
-                (setJ.length ? '<tfoot><tr><td><b>MÉDIA GERAL DE JORNADA</b></td><td class="c"><b>' + fmtDur(medGerJ) + '</b></td>' + footJ + '</tr></tfoot>' : '') + '</table></div>';
+            corpoHtml += gerarSecaoPdfJornada(filtrarSetores(), { somenteAlertas: state.somenteAlertasJornada }).html;
         } else if (aba === 'caminhoes') {
             var cams = ordenarLista(filtrarCaminhoes(), state.sortCam.col, state.sortCam.dir);
             var totJor = cams.reduce(function (a, c) { return a + Number(c.jornada_total_s || 0); }, 0);
@@ -1009,14 +1047,50 @@
 
         var logoUrl = window.location.origin + '/static/logo-locar.png';
         var docHtml = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>' + esc(metaAba.titulo + ' — ' + cidadeNome + ' (' + periodoTxt + ')') + '</title>' +
-            '<style>' +
-            '@page { size: A4 landscape; margin: 10mm 11mm; }' +
+            '<style>' + obterCssPdfBase() + '</style></head><body>' +
+            '<div class="pdf-toolbar"><span>📄 Pré-visualização de PDF — <b>' + esc(metaAba.titulo) + '</b> (' + esc(cidadeNome) + ')</span><button type="button" onclick="window.print()">🖨️ Salvar / Imprimir PDF</button></div>' +
+            '<div class="pdf-page">' +
+            '  <div class="pdf-head">' +
+            '    <div class="pdf-head-left">' +
+            '      <img src="' + logoUrl + '" alt="Locar" onerror="this.style.display=\'none\'">' +
+            '      <div>' +
+            '        <div class="pdf-eyebrow">Painel Completo de Tempos &amp; Operação · Locar Saneamento Ambiental</div>' +
+            '        <div class="pdf-title">' + esc(metaAba.titulo) + '</div>' +
+            '        <div class="pdf-sub">' + esc(metaAba.sub) + '</div>' +
+            '      </div>' +
+            '    </div>' +
+            '    <div class="pdf-meta">' +
+            '      <div><b>Município:</b> ' + esc(cidadeNome) + '</div>' +
+            '      <div><b>Período:</b> ' + esc(periodoTxt) + '</div>' +
+            '      <div><b>Filtros:</b> ' + esc(filtrosResumo) + '</div>' +
+            '      <div><b>Fonte:</b> API ' + platNome + ' · Gerado em ' + esc(geradoEm) + '</div>' +
+            '    </div>' +
+            '  </div>' +
+            corpoHtml +
+            '  <div class="pdf-foot"><span>Sistema LC · Relatório Individual (' + esc(metaAba.titulo) + ')</span><span>' + esc(cidadeNome) + ' · ' + esc(periodoTxt) + '</span></div>' +
+            '</div>' +
+            '<script>window.addEventListener("load", function(){ setTimeout(function(){ window.print(); }, 350); });</script>' +
+            '</body></html>';
+
+        var win = window.open('', '_blank');
+        if (!win) {
+            alert('O navegador bloqueou a abertura da janela de PDF. Permita pop-ups para este site e tente novamente.');
+            return;
+        }
+        win.document.open();
+        win.document.write(docHtml);
+        win.document.close();
+    }
+
+    function obterCssPdfBase() {
+        return '@page { size: A4 landscape; margin: 10mm 11mm; }' +
             '* { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }' +
             'body { margin: 0; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; color: #0F172A; background: #F8FAFC; font-size: 10px; line-height: 1.35; }' +
-            '.pdf-toolbar { position: sticky; top: 0; z-index: 50; background: #0F172A; color: #fff; padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; }' +
+            '.pdf-toolbar { position: sticky; top: 0; z-index: 50; background: #0F172A; color: #fff; padding: 10px 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }' +
             '.pdf-toolbar button { background: #0F766E; color: #fff; border: none; border-radius: 7px; padding: 7px 14px; font-weight: 700; font-size: 12px; cursor: pointer; }' +
             '.pdf-toolbar button:hover { background: #115E59; }' +
             '.pdf-page { max-width: 1120px; margin: 14px auto; background: #FFFFFF; padding: 18px 22px; border-radius: 10px; box-shadow: 0 2px 12px rgba(15,23,42,.08); }' +
+            '.pdf-page-break { break-before: page; page-break-before: always; }' +
             '.pdf-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; border-bottom: 2px solid #0F766E; padding-bottom: 10px; margin-bottom: 12px; }' +
             '.pdf-head-left { display: flex; align-items: center; gap: 12px; }' +
             '.pdf-head img { height: 30px; width: auto; }' +
@@ -1066,40 +1140,421 @@
             '.pt-gantt-blk { position: absolute; top: 0; bottom: 0; }' +
             '.pt-gantt-summary { width: 98px; text-align: right; font-size: 8px; color: #475569; }' +
             '.pdf-foot { display: flex; justify-content: space-between; border-top: 1px solid #E2E8F0; padding-top: 6px; margin-top: 8px; font-size: 8.5px; color: #64748B; }' +
-            '@media print { body { background: #FFFFFF; } .pdf-toolbar { display: none !important; } .pdf-page { margin: 0; padding: 0; box-shadow: none; max-width: none; border-radius: 0; } }' +
-            '</style></head><body>' +
-            '<div class="pdf-toolbar"><span>📄 Pré-visualização de PDF — <b>' + esc(metaAba.titulo) + '</b> (' + esc(cidadeNome) + ')</span><button type="button" onclick="window.print()">🖨️ Salvar / Imprimir PDF</button></div>' +
-            '<div class="pdf-page">' +
+            '@media print { body { background: #FFFFFF; } .pdf-toolbar { display: none !important; } .pdf-page { margin: 0; padding: 0; box-shadow: none; max-width: none; border-radius: 0; } }';
+    }
+
+    function listarCidadesDisponiveis() {
+        var lc = window.__SISTEMA_LC__;
+        var mapa = (lc && lc.getCidadesMapa && lc.getCidadesMapa()) || {};
+        var lista = [];
+        Object.keys(mapa).forEach(function (k) {
+            if (k && k !== 'all') lista.push({ id: k, nome: mapa[k] });
+        });
+        if (!lista.length) {
+            var sel = $('ptSelectCidade');
+            if (sel) {
+                for (var i = 0; i < sel.options.length; i++) {
+                    if (sel.options[i].value && sel.options[i].value !== 'all') {
+                        lista.push({ id: sel.options[i].value, nome: sel.options[i].textContent });
+                    }
+                }
+            }
+        }
+        return lista;
+    }
+
+    async function carregarMesCidadeParaPdf(cid, mesISO, cancelRef) {
+        // Reaproveita state.dados se já estiver carregado para a mesma cidade e mesmo mês
+        if (state.dados && state.dados.resumo && state.dados.resumo.modo === 'mes') {
+            var cidCur = state.dados.resumo.contrato_id || state.cidade;
+            var dtIni = String(state.dados.resumo.data_inicio || '');
+            if (cidCur === cid && dtIni.slice(0, 7) === mesISO) {
+                return state.dados;
+            }
+        }
+        var resp = await fetch('/api/painel-tempos/iniciar', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                cidade: cid,
+                modo: 'mes',
+                mes: mesISO,
+                data: mesISO + '-01',
+                forcar: false
+            })
+        });
+        var res = await resp.json();
+        if (!res || !res.sucesso) {
+            throw new Error((res && res.erro) || 'Falha ao iniciar processamento');
+        }
+        if (res.concluido_imediato && res.resultado) {
+            return res.resultado;
+        }
+        var jobId = res.job_id;
+        while (!cancelRef.cancelled) {
+            await new Promise(function (r) { setTimeout(r, 900); });
+            if (cancelRef.cancelled) throw new Error('Cancelado');
+            var stResp = await fetch('/api/painel-tempos/status?job_id=' + encodeURIComponent(jobId));
+            var st = await stResp.json();
+            if (!st || !st.sucesso) throw new Error((st && st.erro) || 'Erro no status');
+            if (st.status === 'erro') throw new Error(st.erro || 'Erro ao consolidar mês');
+            if (st.status === 'concluido' && st.resultado) return st.resultado;
+        }
+        throw new Error('Cancelado');
+    }
+
+    function abrirModalPdfTodasCidades() {
+        if (getAuthInfo().isShared) return;
+        var cidades = listarCidadesDisponiveis();
+        if (!cidades.length) {
+            alert('Nenhuma cidade disponível para exportação.');
+            return;
+        }
+
+        var old = $('ptAllPdfModalBackdrop');
+        if (old) old.remove();
+
+        var mesPadrao = state.mes || (state.data ? state.data.slice(0, 7) : '') || mesAtualISO();
+        var turnoPadrao = state.turnoFiltro || 'all';
+        var cancelRef = { cancelled: false };
+        var resultadosProntos = null;
+        var cfgPronta = null;
+
+        var bd = document.createElement('div');
+        bd.id = 'ptAllPdfModalBackdrop';
+        bd.className = 'pt-allpdf-backdrop';
+        bd.innerHTML = [
+            '<div class="pt-allpdf-modal" role="dialog" aria-modal="true">',
+            '  <div class="pt-allpdf-head">',
+            '    <div>',
+            '      <h3>📚 PDF Mensal Consolidado — Todas as Cidades</h3>',
+            '      <p>Gera em um único PDF o <b>Tempo Médio × Dia da Semana</b> e o <b>Tempo de Jornada</b> de todas as ' + cidades.length + ' cidades.</p>',
+            '    </div>',
+            '    <button type="button" class="pt-allpdf-close" id="ptAllPdfBtnX" title="Fechar">✕</button>',
+            '  </div>',
+            '  <div class="pt-allpdf-cfg" id="ptAllPdfCfg">',
+            '    <div class="pt-allpdf-field">',
+            '      <label for="ptAllPdfMes">Mês de referência</label>',
+            '      <input type="month" id="ptAllPdfMes" value="' + esc(mesPadrao) + '" max="' + esc(mesAtualISO()) + '" />',
+            '    </div>',
+            '    <div class="pt-allpdf-field">',
+            '      <label for="ptAllPdfTurno">Turno</label>',
+            '      <select id="ptAllPdfTurno">',
+            '        <option value="all"' + (turnoPadrao === 'all' ? ' selected' : '') + '>Todos os turnos</option>',
+            '        <option value="DIURNO"' + (turnoPadrao === 'DIURNO' ? ' selected' : '') + '>☀️ Somente Diurno</option>',
+            '        <option value="NOTURNO"' + (turnoPadrao === 'NOTURNO' ? ' selected' : '') + '>🌙 Somente Noturno</option>',
+            '      </select>',
+            '    </div>',
+            '    <div class="pt-allpdf-field pt-allpdf-field-wide">',
+            '      <label>Conteúdo incluído por cidade</label>',
+            '      <div class="pt-allpdf-checks">',
+            '        <label><input type="checkbox" id="ptAllPdfIncSemana" checked /> 📅 Tempo Médio × Dia da Semana</label>',
+            '        <label><input type="checkbox" id="ptAllPdfIncJornada" checked /> ⏱️ Tempo de Jornada</label>',
+            '      </div>',
+            '    </div>',
+            '  </div>',
+            '  <div class="pt-allpdf-prog-wrap" id="ptAllPdfProgWrap" style="display:none;">',
+            '    <div class="pt-allpdf-prog-top">',
+            '      <span id="ptAllPdfProgTxt">Preparando...</span>',
+            '      <b id="ptAllPdfProgPct">0%</b>',
+            '    </div>',
+            '    <div class="pt-prog-track"><div class="pt-prog-bar" id="ptAllPdfProgBar" style="width:4%"></div></div>',
+            '  </div>',
+            '  <div class="pt-allpdf-city-grid" id="ptAllPdfCityGrid">',
+            cidades.map(function (c) {
+                return '<div class="pt-allpdf-city-item" id="ptAllPdfCity_' + esc(c.id.replace(/[^a-zA-Z0-9_-]/g, '_')) + '">' +
+                    '<span class="nm">' + esc(c.nome) + '</span>' +
+                    '<span class="st">Aguardando</span>' +
+                    '</div>';
+            }).join(''),
+            '  </div>',
+            '  <div class="pt-allpdf-foot">',
+            '    <button type="button" class="pt-btn" id="ptAllPdfBtnCancelar">Cancelar</button>',
+            '    <button type="button" class="pt-btn pt-btn-primary" id="ptAllPdfBtnIniciar">🚀 Carregar Todas e Gerar PDF</button>',
+            '    <button type="button" class="pt-btn pt-btn-pdf-ready" id="ptAllPdfBtnAbrir" style="display:none;">🖨️ Abrir / Salvar PDF Consolidado</button>',
+            '  </div>',
+            '</div>'
+        ].join('');
+
+        document.body.appendChild(bd);
+
+        function fechar() {
+            cancelRef.cancelled = true;
+            if (bd && bd.parentNode) bd.parentNode.removeChild(bd);
+        }
+
+        function setCityStatus(cid, cls, txt) {
+            var el = $('ptAllPdfCity_' + cid.replace(/[^a-zA-Z0-9_-]/g, '_'));
+            if (!el) return;
+            el.className = 'pt-allpdf-city-item ' + (cls || '');
+            var stEl = el.querySelector('.st');
+            if (stEl) stEl.textContent = txt;
+        }
+
+        $('ptAllPdfBtnX').addEventListener('click', fechar);
+        $('ptAllPdfBtnCancelar').addEventListener('click', fechar);
+        bd.addEventListener('click', function (ev) {
+            if (ev.target === bd) fechar();
+        });
+
+        $('ptAllPdfBtnAbrir').addEventListener('click', function () {
+            if (resultadosProntos && cfgPronta) {
+                abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta);
+            }
+        });
+
+        $('ptAllPdfBtnIniciar').addEventListener('click', async function () {
+            var mesSel = ($('ptAllPdfMes').value || '').trim();
+            var turnoSel = $('ptAllPdfTurno').value || 'all';
+            var incSemana = $('ptAllPdfIncSemana').checked;
+            var incJornada = $('ptAllPdfIncJornada').checked;
+            if (!mesSel) { alert('Selecione o mês de referência.'); return; }
+            if (!incSemana && !incJornada) { alert('Selecione ao menos um relatório (Tempo Médio ou Tempo de Jornada).'); return; }
+
+            cancelRef.cancelled = false;
+            resultadosProntos = null;
+            cfgPronta = { mes: mesSel, turno: turnoSel, incSemana: incSemana, incJornada: incJornada };
+
+            $('ptAllPdfBtnIniciar').disabled = true;
+            $('ptAllPdfBtnAbrir').style.display = 'none';
+            $('ptAllPdfMes').disabled = true;
+            $('ptAllPdfTurno').disabled = true;
+            $('ptAllPdfIncSemana').disabled = true;
+            $('ptAllPdfIncJornada').disabled = true;
+            $('ptAllPdfProgWrap').style.display = 'block';
+
+            cidades.forEach(function (c) { setCityStatus(c.id, '', 'Na fila...'); });
+
+            var total = cidades.length;
+            var concluidas = 0;
+            var resultados = new Array(total);
+            var idx = 0;
+
+            function atualizarProg() {
+                var pct = Math.round((concluidas / Math.max(1, total)) * 100);
+                $('ptAllPdfProgTxt').textContent = 'Consolidando mês ' + mesSel + ' — ' + concluidas + ' de ' + total + ' cidades';
+                $('ptAllPdfProgPct').textContent = pct + '%';
+                $('ptAllPdfProgBar').style.width = Math.max(4, pct) + '%';
+            }
+            atualizarProg();
+
+            async function worker() {
+                while (!cancelRef.cancelled) {
+                    var myIdx = idx++;
+                    if (myIdx >= total) break;
+                    var cidObj = cidades[myIdx];
+                    setCityStatus(cidObj.id, 'is-loading', '⏳ Carregando...');
+                    try {
+                        var dadosCid = await carregarMesCidadeParaPdf(cidObj.id, mesSel, cancelRef);
+                        if (cancelRef.cancelled) return;
+                        var qtdSet = (dadosCid && dadosCid.setores ? dadosCid.setores.length : 0);
+                        resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: dadosCid, erro: null };
+                        setCityStatus(cidObj.id, qtdSet > 0 ? 'is-ok' : 'is-warn', qtdSet > 0 ? ('✅ ' + qtdSet + ' setores') : '⚠️ Sem dados');
+                    } catch (err) {
+                        if (cancelRef.cancelled) return;
+                        resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: null, erro: String(err && err.message ? err.message : err) };
+                        setCityStatus(cidObj.id, 'is-err', '❌ Erro');
+                    }
+                    concluidas++;
+                    atualizarProg();
+                }
+            }
+
+            // 2 workers em paralelo para rapidez sem sobrecarregar servidor
+            await Promise.all([worker(), worker()]);
+            if (cancelRef.cancelled) return;
+
+            resultadosProntos = resultados;
+            var okCount = resultados.filter(function (x) { return x && x.dados && (x.dados.setores || []).length > 0; }).length;
+            $('ptAllPdfProgTxt').textContent = 'Concluído! ' + okCount + ' de ' + total + ' cidades com dados no mês ' + mesSel + '.';
+            $('ptAllPdfProgPct').textContent = '100%';
+            $('ptAllPdfProgBar').style.width = '100%';
+            $('ptAllPdfBtnIniciar').style.display = 'none';
+            $('ptAllPdfBtnAbrir').style.display = 'inline-flex';
+            $('ptAllPdfBtnCancelar').textContent = 'Fechar';
+
+            // Tenta abrir automaticamente; se o navegador bloquear pop-up por ser assíncrono, o botão verde fica pronto
+            var abriu = abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta, true);
+            if (!abriu) {
+                $('ptAllPdfProgTxt').textContent = 'PDF pronto! Clique no botão verde abaixo para abrir e salvar.';
+            }
+        });
+    }
+
+    function abrirPdfConsolidadoTodasCidades(resultados, cfg, silenciosoPopup) {
+        var logoUrl = window.location.origin + '/static/logo-locar.png';
+        var geradoEm = new Date().toLocaleString('pt-BR');
+        var turnoTxt = cfg.turno === 'DIURNO' ? 'Somente Diurno' : (cfg.turno === 'NOTURNO' ? 'Somente Noturno' : 'Todos os turnos');
+        var tituloTipos = (cfg.incSemana && cfg.incJornada)
+            ? 'Tempo Médio × Dia da Semana & Tempo de Jornada'
+            : (cfg.incSemana ? 'Tempo Médio × Dia da Semana' : 'Tempo de Jornada (Entrada → Saída)');
+
+        var mesParts = String(cfg.mes || '').split('-');
+        var nomesMeses = ['Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho', 'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'];
+        var mesRotulo = (mesParts.length === 2 && nomesMeses[Number(mesParts[1]) - 1])
+            ? (nomesMeses[Number(mesParts[1]) - 1] + '/' + mesParts[0])
+            : cfg.mes;
+
+        function filtrarSetoresCid(dadosCid) {
+            var lista = (dadosCid && dadosCid.setores) || [];
+            if (!cfg.turno || cfg.turno === 'all') return lista;
+            return lista.filter(function (s) { return s.turno === cfg.turno; });
+        }
+
+        // Prepara seções de cada cidade e coleta KPIs para a capa executiva
+        var resumoLinhas = [];
+        var paginasCidadesHtml = '';
+        var totCidadesComDados = 0;
+        var totSetoresGeral = 0;
+        var totAlertasSem = 0;
+        var totUrgGeral = 0;
+        var totExtGeral = 0;
+
+        resultados.forEach(function (item) {
+            if (!item) return;
+            var d = item.dados;
+            var r = (d && d.resumo) || {};
+            var cidNome = r.contrato_nome || item.nome || item.id;
+            var periodoCid = r.rotulo_periodo || (r.data_inicio_fmt && r.data_fim_fmt ? (r.data_inicio_fmt + ' a ' + r.data_fim_fmt) : mesRotulo);
+            var ehRascol = (item.id === 'jaboatao') || (r.contrato_id === 'jaboatao');
+            var platNome = ehRascol ? 'Rascol' : 'Inlog';
+            var setCid = d ? filtrarSetoresCid(d) : [];
+
+            if (!d || !setCid.length) {
+                resumoLinhas.push(
+                    '<tr>' +
+                    '<td><b>' + esc(cidNome) + '</b></td>' +
+                    '<td class="c mut">0</td>' +
+                    '<td class="c mut">—</td>' +
+                    '<td class="c mut">—</td>' +
+                    '<td class="c mut">—</td>' +
+                    '<td class="c mut">' + (item.erro ? '<span class="b err">Erro</span>' : 'Sem dados') + '</td>' +
+                    '<td class="c mut">—</td>' +
+                    '</tr>'
+                );
+                return;
+            }
+
+            totCidadesComDados++;
+            totSetoresGeral += setCid.length;
+
+            var secSem = gerarSecaoPdfSemana(setCid, { somenteAlertas: false });
+            var secJor = gerarSecaoPdfJornada(setCid, { somenteAlertas: false });
+            var medCobCid = setCid.reduce(function (a, s) { return a + Number(s.pct_cobertura || 0); }, 0) / setCid.length;
+
+            totAlertasSem += secSem.stats.qMA;
+            totUrgGeral += secJor.stats.qUrg;
+            totExtGeral += secJor.stats.qExt;
+
+            resumoLinhas.push(
+                '<tr>' +
+                '<td><b>' + esc(cidNome) + '</b><div class="sm">' + esc(periodoCid) + ' · ' + platNome + '</div></td>' +
+                '<td class="c"><b>' + setCid.length + '</b></td>' +
+                '<td class="c ok"><b>' + medCobCid.toFixed(1) + '%</b></td>' +
+                '<td class="c"><b>' + fmtDur(secSem.stats.medGerW) + '</b></td>' +
+                '<td class="c ' + (secJor.stats.medGerJ > 37200 ? 'err' : (secJor.stats.medGerJ >= 30000 ? 'warn' : 'ok')) + '"><b>' + fmtDur(secJor.stats.medGerJ) + '</b></td>' +
+                '<td class="c">' + (secSem.stats.qMA > 0 ? '<span class="b err">' + secSem.stats.qMA + ' muito abaixo</span>' : '<span class="b ok">0</span>') + (secSem.stats.qAb > 0 ? ' <span class="sm">(' + secSem.stats.qAb + ' mod.)</span>' : '') + '</td>' +
+                '<td class="c">' + (secJor.stats.qUrg > 0 ? '<span class="b err">' + secJor.stats.qUrg + ' urg.</span> ' : '') + (secJor.stats.qExt > 0 ? '<span class="b warn">' + secJor.stats.qExt + ' extra</span>' : (secJor.stats.qUrg === 0 ? '<span class="b ok">Padrão</span>' : '')) + '</td>' +
+                '</tr>'
+            );
+
+            if (cfg.incSemana) {
+                paginasCidadesHtml += '<div class="pdf-page pdf-page-break">' +
+                    '  <div class="pdf-head">' +
+                    '    <div class="pdf-head-left">' +
+                    '      <img src="' + logoUrl + '" alt="Locar" onerror="this.style.display=\'none\'">' +
+                    '      <div>' +
+                    '        <div class="pdf-eyebrow">' + esc(cidNome) + ' · Relatório Mensal Consolidado</div>' +
+                    '        <div class="pdf-title">📅 Tempo Médio por Setor × Dia da Semana — ' + esc(cidNome) + '</div>' +
+                    '        <div class="pdf-sub">Comparativo semanal do tempo efetivo médio por setor e desvios no mês</div>' +
+                    '      </div>' +
+                    '    </div>' +
+                    '    <div class="pdf-meta">' +
+                    '      <div><b>Município:</b> ' + esc(cidNome) + '</div>' +
+                    '      <div><b>Período:</b> ' + esc(periodoCid) + '</div>' +
+                    '      <div><b>Turno:</b> ' + esc(turnoTxt) + '</div>' +
+                    '      <div><b>Fonte:</b> API ' + platNome + '</div>' +
+                    '    </div>' +
+                    '  </div>' +
+                    secSem.html +
+                    '  <div class="pdf-foot"><span>Sistema LC · Tempo Médio × Dia da Semana</span><span>' + esc(cidNome) + ' · ' + esc(periodoCid) + '</span></div>' +
+                    '</div>';
+            }
+
+            if (cfg.incJornada) {
+                paginasCidadesHtml += '<div class="pdf-page pdf-page-break">' +
+                    '  <div class="pdf-head">' +
+                    '    <div class="pdf-head-left">' +
+                    '      <img src="' + logoUrl + '" alt="Locar" onerror="this.style.display=\'none\'">' +
+                    '      <div>' +
+                    '        <div class="pdf-eyebrow">' + esc(cidNome) + ' · Relatório Mensal Consolidado</div>' +
+                    '        <div class="pdf-title">⏱️ Tempo de Jornada (Entrada → Saída) × Dia da Semana — ' + esc(cidNome) + '</div>' +
+                    '        <div class="pdf-sub">Controle de jornada operacional por setor · Padrão &lt; 08h20 · Hora Extra 08h20–10h20 · Urgência &gt; 10h20</div>' +
+                    '      </div>' +
+                    '    </div>' +
+                    '    <div class="pdf-meta">' +
+                    '      <div><b>Município:</b> ' + esc(cidNome) + '</div>' +
+                    '      <div><b>Período:</b> ' + esc(periodoCid) + '</div>' +
+                    '      <div><b>Turno:</b> ' + esc(turnoTxt) + '</div>' +
+                    '      <div><b>Fonte:</b> API ' + platNome + '</div>' +
+                    '    </div>' +
+                    '  </div>' +
+                    secJor.html +
+                    '  <div class="pdf-foot"><span>Sistema LC · Tempo de Jornada (Entrada → Saída)</span><span>' + esc(cidNome) + ' · ' + esc(periodoCid) + '</span></div>' +
+                    '</div>';
+            }
+        });
+
+        var capaHtml = '<div class="pdf-page">' +
             '  <div class="pdf-head">' +
             '    <div class="pdf-head-left">' +
             '      <img src="' + logoUrl + '" alt="Locar" onerror="this.style.display=\'none\'">' +
             '      <div>' +
             '        <div class="pdf-eyebrow">Painel Completo de Tempos &amp; Operação · Locar Saneamento Ambiental</div>' +
-            '        <div class="pdf-title">' + esc(metaAba.titulo) + '</div>' +
-            '        <div class="pdf-sub">' + esc(metaAba.sub) + '</div>' +
+            '        <div class="pdf-title">Relatório Mensal Consolidado — Todas as Cidades</div>' +
+            '        <div class="pdf-sub">' + esc(tituloTipos) + '</div>' +
             '      </div>' +
             '    </div>' +
             '    <div class="pdf-meta">' +
-            '      <div><b>Município:</b> ' + esc(cidadeNome) + '</div>' +
-            '      <div><b>Período:</b> ' + esc(periodoTxt) + '</div>' +
-            '      <div><b>Filtros:</b> ' + esc(filtrosResumo) + '</div>' +
-            '      <div><b>Fonte:</b> API ' + platNome + ' · Gerado em ' + esc(geradoEm) + '</div>' +
+            '      <div><b>Escopo:</b> Todas as Cidades (' + totCidadesComDados + ' com dados)</div>' +
+            '      <div><b>Mês:</b> ' + esc(mesRotulo) + '</div>' +
+            '      <div><b>Turno:</b> ' + esc(turnoTxt) + '</div>' +
+            '      <div><b>Gerado em:</b> ' + esc(geradoEm) + '</div>' +
             '    </div>' +
             '  </div>' +
-            corpoHtml +
-            '  <div class="pdf-foot"><span>Sistema LC · Relatório Individual (' + esc(metaAba.titulo) + ')</span><span>' + esc(cidadeNome) + ' · ' + esc(periodoTxt) + '</span></div>' +
-            '</div>' +
-            '<script>window.addEventListener("load", function(){ setTimeout(function(){ window.print(); }, 350); });</script>' +
+            '  <div class="pdf-kpis">' +
+            '    <div class="pdf-kpi"><div class="lbl">CIDADES CONSOLIDADAS</div><div class="val">' + totCidadesComDados + '</div><div class="sub">de ' + resultados.length + ' município(s)</div></div>' +
+            '    <div class="pdf-kpi"><div class="lbl">TOTAL DE SETORES</div><div class="val">' + totSetoresGeral + '</div><div class="sub">no mês ' + esc(mesRotulo) + '</div></div>' +
+            '    <div class="pdf-kpi ' + (totAlertasSem > 0 ? 'err-box' : 'ok-box') + '"><div class="lbl">TEMPO MÉDIO ≤ -20%</div><div class="val">' + totAlertasSem + '</div><div class="sub">ocorrências dia/setor</div></div>' +
+            '    <div class="pdf-kpi ' + (totUrgGeral > 0 ? 'err-box' : (totExtGeral > 0 ? 'warn-box' : 'ok-box')) + '"><div class="lbl">JORNADA URGÊNCIA (&gt; 10h20)</div><div class="val">' + totUrgGeral + '</div><div class="sub">' + totExtGeral + ' hora extra (08h20–10h20)</div></div>' +
+            '  </div>' +
+            '  <div class="pdf-card"><h4>Resumo Comparativo Mensal por Município</h4>' +
+            '    <table><thead><tr>' +
+            '      <th>Município</th><th class="c">Setores</th><th class="c">Cobertura Média</th><th class="c">Tempo Efetivo Médio</th><th class="c">Jornada Média</th><th class="c">Alertas Tempo Médio</th><th class="c">Alertas Jornada</th>' +
+            '    </tr></thead><tbody>' + resumoLinhas.join('') + '</tbody></table>' +
+            '  </div>' +
+            '  <div class="pdf-foot"><span>Sistema LC · Consolidado Mensal Todas as Cidades (' + esc(tituloTipos) + ')</span><span>' + esc(mesRotulo) + ' · Gerado em ' + esc(geradoEm) + '</span></div>' +
+            '</div>';
+
+        var docHtml = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>' + esc('PDF Mensal Todas as Cidades — ' + tituloTipos + ' (' + mesRotulo + ')') + '</title>' +
+            '<style>' + obterCssPdfBase() + '</style></head><body>' +
+            '<div class="pdf-toolbar"><span>📚 Pré-visualização Consolidada — <b>' + esc(tituloTipos) + '</b> · ' + totCidadesComDados + ' cidades (' + esc(mesRotulo) + ')</span><button type="button" onclick="window.print()">🖨️ Salvar / Imprimir PDF</button></div>' +
+            capaHtml +
+            paginasCidadesHtml +
+            '<script>window.addEventListener("load", function(){ setTimeout(function(){ window.print(); }, 450); });</script>' +
             '</body></html>';
 
         var win = window.open('', '_blank');
         if (!win) {
-            alert('O navegador bloqueou a abertura da janela de PDF. Permita pop-ups para este site e tente novamente.');
-            return;
+            if (!silenciosoPopup) {
+                alert('O navegador bloqueou a abertura da janela de PDF. Permita pop-ups para este site e tente novamente.');
+            }
+            return false;
         }
         win.document.open();
         win.document.write(docHtml);
         win.document.close();
+        return true;
     }
 
     function renderAbaSemana(box) {
