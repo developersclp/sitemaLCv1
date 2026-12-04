@@ -1444,7 +1444,7 @@ def _gerar_blocos_caminhao(
                 set_r = reg.get("setor") or "Setor"
                 for m in reg.get("macros") or []:
                     dt_m = _parse_dt(m.get("dataHora"))
-                    if not dt_m:
+                    if not dt_m or dt_m < dt_ini_op or dt_m > dt_fim_op:
                         continue
                     c = str(m.get("campo") or "").upper().strip()
                     v = str(m.get("valor") or "").strip().rstrip("\x00")
@@ -3098,12 +3098,71 @@ def calcular_painel_dia_cidade(
         dist_set_m = sum(c["dist_m"] for c in cam_list)
 
         if cam_list:
-            dt_ini_s = min(c["entrada_dt"] for c in cam_list)
-            dt_fim_s = max(c["saida_dt"] for c in cam_list)
+            # Seleciona placas relevantes (principal + apoios com presença >= 10 min ou >= 15% do setor ou confirmados no RD)
+            cam_ord_j = sorted(cam_list, key=lambda x: (-int(bool(x.get("confirmado_inlog"))), -float(x.get("tempo_s") or 0.0)))
+            placas_relevantes = {cam_ord_j[0]["placa"]}
+            for cj in cam_ord_j[1:]:
+                if (
+                    cj.get("confirmado_inlog")
+                    or float(cj.get("tempo_s") or 0.0) >= 600.0
+                    or (tempo_efetivo_s > 0 and float(cj.get("tempo_s") or 0.0) / tempo_efetivo_s >= 0.15)
+                ):
+                    placas_relevantes.add(cj["placa"])
+
+            tl_set_all = sorted(setor_timeline_raw.get(s_cod, []), key=lambda x: x["start_s"])
+            tl_rel = [seg_t for seg_t in tl_set_all if seg_t.get("placa") in placas_relevantes] or tl_set_all
+
+            # Agrupa blocos em sessões contínuas (folga máxima de 4h entre blocos absorve aterro/almoço,
+            # mas separa passagens isoladas em outro turno ou no dia seguinte D+1)
+            GAP_MAX_SESSAO_S = 14400.0
+            sessoes: List[List[Dict[str, Any]]] = []
+            for seg_t in tl_rel:
+                if not sessoes:
+                    sessoes.append([seg_t])
+                else:
+                    ult_end_s = max(x["end_s"] for x in sessoes[-1])
+                    if (seg_t["start_s"] - ult_end_s) <= GAP_MAX_SESSAO_S:
+                        sessoes[-1].append(seg_t)
+                    else:
+                        sessoes.append([seg_t])
+
+            if sessoes:
+                turno_set = str(s_meta.get("turno") or "DIURNO").upper()
+
+                def _score_sessao(sess: List[Dict[str, Any]]) -> Tuple[float, int]:
+                    ef_sess = sum(float(x.get("dur_s") or 0.0) for x in sess)
+                    ini_dt_sess = _parse_dt(sess[0].get("start"))
+                    compat = 0
+                    if ini_dt_sess:
+                        if turno_set == "NOTURNO":
+                            compat = 1 if (ini_dt_sess.hour >= 15 or ini_dt_sess.hour < 6) else 0
+                        else:
+                            compat = 1 if (5 <= ini_dt_sess.hour < 17 and ini_dt_sess.date() == dt_ini_op.date()) else 0
+                    # Prioriza fortemente a sessão com maior tempo efetivo (com bônus de 20% se compatível com o turno)
+                    return (ef_sess * (1.2 if compat else 1.0), compat)
+
+                sess_princ = max(sessoes, key=_score_sessao)
+                dt_ini_cand = _parse_dt(sess_princ[0].get("start"))
+                dt_fim_cand = max(
+                    (_parse_dt(x.get("end")) for x in sess_princ if _parse_dt(x.get("end")) is not None),
+                    default=None,
+                )
+                if dt_ini_cand and dt_fim_cand and dt_fim_cand >= dt_ini_cand:
+                    dt_ini_s = dt_ini_cand
+                    dt_fim_s = dt_fim_cand
+                    tl_set = sess_princ
+                else:
+                    dt_ini_s = min(c["entrada_dt"] for c in cam_list)
+                    dt_fim_s = max(c["saida_dt"] for c in cam_list)
+                    tl_set = tl_set_all
+            else:
+                dt_ini_s = min(c["entrada_dt"] for c in cam_list)
+                dt_fim_s = max(c["saida_dt"] for c in cam_list)
+                tl_set = tl_set_all
+
             janela_s = max(0.0, (dt_fim_s - dt_ini_s).total_seconds())
             # Intervalo externo = tempo fora do setor entre o início e o fim (ex.: descarga no aterro)
             # Quando há 2 caminhões simultâneos, a soma dos tempos individuais pode superar a janela; limita >= 0
-            tl_set = sorted(setor_timeline_raw.get(s_cod, []), key=lambda x: x["start_s"])
             ocupado_uniao_s = 0.0
             cur_a, cur_b = None, None
             for seg_t in tl_set:

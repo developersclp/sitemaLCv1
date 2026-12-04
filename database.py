@@ -906,6 +906,15 @@ def init_db():
                     "INSERT INTO engine_meta (chave, valor) VALUES ('fix_paulista_garagem_aterro_v2', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+
+            # Migração única após correção global da duração de janela por sessão/turno (evita 20h-34h)
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'fix_janela_setor_sessao_v1'")
+            if cur.fetchone() is None:
+                cur.execute("DELETE FROM painel_tempos_dia_cache")
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('fix_janela_setor_sessao_v1', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 
