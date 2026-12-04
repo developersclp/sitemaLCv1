@@ -1172,36 +1172,85 @@
                 return state.dados;
             }
         }
-        var resp = await fetch('/api/painel-tempos/iniciar', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                cidade: cid,
-                modo: 'mes',
-                mes: mesISO,
-                data: mesISO + '-01',
-                forcar: false
-            })
-        });
-        var res = await resp.json();
-        if (!res || !res.sucesso) {
-            throw new Error((res && res.erro) || 'Falha ao iniciar processamento');
+
+        async function tentarUmaVez() {
+            var resp = await fetch('/api/painel-tempos/iniciar', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    cidade: cid,
+                    modo: 'mes',
+                    mes: mesISO,
+                    data: mesISO + '-01',
+                    forcar: false
+                })
+            });
+            if (!resp.ok) {
+                throw new Error('HTTP ' + resp.status + ' ao iniciar');
+            }
+            var res = await resp.json();
+            if (!res || !res.sucesso) {
+                throw new Error((res && res.erro) || 'Falha ao iniciar processamento');
+            }
+            if ((res.concluido_imediato || res.status === 'done') && res.resultado) {
+                return res.resultado;
+            }
+            var jobId = res.job_id;
+            var falhasRede = 0;
+            while (!cancelRef.cancelled) {
+                await new Promise(function (r) { setTimeout(r, 1100); });
+                if (cancelRef.cancelled) throw new Error('Cancelado');
+                try {
+                    var stResp = await fetch('/api/painel-tempos/status?job_id=' + encodeURIComponent(jobId));
+                    if (stResp.status === 404) {
+                        throw new Error('JOB_EXPIRADO');
+                    }
+                    if (!stResp.ok) {
+                        falhasRede++;
+                        if (falhasRede >= 12) throw new Error('HTTP ' + stResp.status + ' no status');
+                        await new Promise(function (r) { setTimeout(r, 1500); });
+                        continue;
+                    }
+                    var st = await stResp.json();
+                    falhasRede = 0;
+                    if (!st || !st.sucesso) {
+                        throw new Error((st && st.erro) || 'Erro no status');
+                    }
+                    if (st.status === 'error' || st.status === 'erro') {
+                        throw new Error(st.erro || 'Erro ao consolidar mês');
+                    }
+                    if ((st.status === 'done' || st.status === 'concluido') && st.resultado) {
+                        return st.resultado;
+                    }
+                    if (typeof onProgress === 'function') onProgress(st);
+                } catch (errPoll) {
+                    if (errPoll && (errPoll.message === 'Cancelado' || errPoll.message === 'JOB_EXPIRADO')) {
+                        throw errPoll;
+                    }
+                    falhasRede++;
+                    if (falhasRede >= 12) throw errPoll;
+                    await new Promise(function (r) { setTimeout(r, 1500); });
+                }
+            }
+            throw new Error('Cancelado');
         }
-        if ((res.concluido_imediato || res.status === 'done') && res.resultado) {
-            return res.resultado;
-        }
-        var jobId = res.job_id;
-        while (!cancelRef.cancelled) {
-            await new Promise(function (r) { setTimeout(r, 900); });
+
+        // Até 2 tentativas automáticas (aproveitando dias já cacheados na 1ª tentativa)
+        var ultimoErro = null;
+        for (var tent = 1; tent <= 2; tent++) {
             if (cancelRef.cancelled) throw new Error('Cancelado');
-            var stResp = await fetch('/api/painel-tempos/status?job_id=' + encodeURIComponent(jobId));
-            var st = await stResp.json();
-            if (!st || !st.sucesso) throw new Error((st && st.erro) || 'Erro no status');
-            if (st.status === 'error' || st.status === 'erro') throw new Error(st.erro || 'Erro ao consolidar mês');
-            if ((st.status === 'done' || st.status === 'concluido') && st.resultado) return st.resultado;
-            if (typeof onProgress === 'function') onProgress(st);
+            try {
+                return await tentarUmaVez();
+            } catch (e) {
+                if (e && e.message === 'Cancelado') throw e;
+                ultimoErro = e;
+                if (tent < 2) {
+                    if (typeof onProgress === 'function') onProgress({ retry: true });
+                    await new Promise(function (r) { setTimeout(r, 2000); });
+                }
+            }
         }
-        throw new Error('Cancelado');
+        throw ultimoErro || new Error('Falha ao consolidar cidade');
     }
 
     function abrirModalPdfTodasCidades() {
@@ -1271,6 +1320,7 @@
             '  </div>',
             '  <div class="pt-allpdf-foot">',
             '    <button type="button" class="pt-btn" id="ptAllPdfBtnCancelar">Cancelar</button>',
+            '    <button type="button" class="pt-btn" id="ptAllPdfBtnRetry" style="display:none;background:#FEF2F2;color:#B91C1C;border-color:#FCA5A5;">↻ Reprocessar com erro</button>',
             '    <button type="button" class="pt-btn pt-btn-primary" id="ptAllPdfBtnIniciar">🚀 Carregar Todas e Gerar PDF</button>',
             '    <button type="button" class="pt-btn pt-btn-pdf-ready" id="ptAllPdfBtnAbrir" style="display:none;">🖨️ Abrir / Salvar PDF Consolidado</button>',
             '  </div>',
@@ -1284,10 +1334,11 @@
             if (bd && bd.parentNode) bd.parentNode.removeChild(bd);
         }
 
-        function setCityStatus(cid, cls, txt) {
+        function setCityStatus(cid, cls, txt, titleTxt) {
             var el = $('ptAllPdfCity_' + cid.replace(/[^a-zA-Z0-9_-]/g, '_'));
             if (!el) return;
             el.className = 'pt-allpdf-city-item ' + (cls || '');
+            el.title = titleTxt || '';
             var stEl = el.querySelector('.st');
             if (stEl) stEl.textContent = txt;
         }
@@ -1304,6 +1355,104 @@
             }
         });
 
+        var resultados = new Array(cidades.length);
+
+        async function executarIndices(indices, mesSel) {
+            var total = cidades.length;
+            $('ptAllPdfBtnIniciar').disabled = true;
+            $('ptAllPdfBtnRetry').style.display = 'none';
+            $('ptAllPdfBtnAbrir').style.display = 'none';
+            $('ptAllPdfProgWrap').style.display = 'block';
+
+            function contarConcluidas() {
+                var c = 0;
+                for (var i = 0; i < total; i++) {
+                    if (resultados[i]) c++;
+                }
+                return c;
+            }
+
+            function atualizarProg() {
+                var conc = contarConcluidas();
+                var pct = Math.round((conc / Math.max(1, total)) * 100);
+                $('ptAllPdfProgTxt').textContent = 'Consolidando mês ' + mesSel + ' — ' + conc + ' de ' + total + ' cidades';
+                $('ptAllPdfProgPct').textContent = pct + '%';
+                $('ptAllPdfProgBar').style.width = Math.max(4, pct) + '%';
+            }
+
+            indices.forEach(function (i) {
+                resultados[i] = null;
+                setCityStatus(cidades[i].id, '', 'Na fila...');
+            });
+            atualizarProg();
+
+            // 1 cidade por vez (o backend já paraleliza 3 dias internos por cidade, evitando picos de RAM/502 no Railway)
+            for (var k = 0; k < indices.length; k++) {
+                if (cancelRef.cancelled) return;
+                var myIdx = indices[k];
+                var cidObj = cidades[myIdx];
+                setCityStatus(cidObj.id, 'is-loading', '⏳ Carregando...');
+                try {
+                    var dadosCid = await carregarMesCidadeParaPdf(cidObj.id, mesSel, cancelRef, function (st) {
+                        if (st && st.retry) {
+                            setCityStatus(cidObj.id, 'is-loading', '⏳ Retentando...');
+                            return;
+                        }
+                        var ec = Number((st && st.etapas_concluidas) || 0);
+                        var et = Number((st && st.etapas_total) || 0);
+                        if (et > 0) {
+                            setCityStatus(cidObj.id, 'is-loading', '⏳ ' + ec + '/' + et + ' dias');
+                        }
+                    });
+                    if (cancelRef.cancelled) return;
+                    var qtdSet = (dadosCid && dadosCid.setores ? dadosCid.setores.length : 0);
+                    resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: dadosCid, erro: null };
+                    setCityStatus(cidObj.id, qtdSet > 0 ? 'is-ok' : 'is-warn', qtdSet > 0 ? ('✅ ' + qtdSet + ' setores') : '⚠️ Sem dados');
+                } catch (err) {
+                    if (cancelRef.cancelled) return;
+                    var msgErr = String(err && err.message ? err.message : err);
+                    resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: null, erro: msgErr };
+                    setCityStatus(cidObj.id, 'is-err', '❌ Erro', msgErr);
+                }
+                atualizarProg();
+            }
+
+            if (cancelRef.cancelled) return;
+            resultadosProntos = resultados.slice();
+            var okCount = resultadosProntos.filter(function (x) { return x && x.dados && (x.dados.setores || []).length > 0; }).length;
+            var errIdxs = [];
+            resultadosProntos.forEach(function (x, i) { if (x && x.erro) errIdxs.push(i); });
+
+            $('ptAllPdfProgPct').textContent = '100%';
+            $('ptAllPdfProgBar').style.width = '100%';
+            $('ptAllPdfBtnIniciar').style.display = 'none';
+            $('ptAllPdfBtnAbrir').style.display = 'inline-flex';
+            $('ptAllPdfBtnCancelar').textContent = 'Fechar';
+
+            if (errIdxs.length > 0) {
+                $('ptAllPdfBtnRetry').style.display = 'inline-flex';
+                $('ptAllPdfBtnRetry').textContent = '↻ Reprocessar ' + errIdxs.length + ' com erro';
+                $('ptAllPdfProgTxt').textContent = okCount + ' de ' + total + ' cidades prontas (' + errIdxs.length + ' com erro — clique em Reprocessar ou abra o PDF assim mesmo).';
+            } else {
+                $('ptAllPdfProgTxt').textContent = 'Concluído! ' + okCount + ' de ' + total + ' cidades com dados no mês ' + mesSel + '.';
+                var abriu = abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta, true);
+                if (!abriu) {
+                    $('ptAllPdfProgTxt').textContent = 'PDF pronto! Clique no botão verde abaixo para abrir e salvar.';
+                }
+            }
+        }
+
+        $('ptAllPdfBtnRetry').addEventListener('click', async function () {
+            if (!cfgPronta) return;
+            var errIdxs = [];
+            for (var i = 0; i < cidades.length; i++) {
+                if (!resultados[i] || resultados[i].erro) errIdxs.push(i);
+            }
+            if (!errIdxs.length) return;
+            cancelRef.cancelled = false;
+            await executarIndices(errIdxs, cfgPronta.mes);
+        });
+
         $('ptAllPdfBtnIniciar').addEventListener('click', async function () {
             var mesSel = ($('ptAllPdfMes').value || '').trim();
             var turnoSel = $('ptAllPdfTurno').value || 'all';
@@ -1316,75 +1465,13 @@
             resultadosProntos = null;
             cfgPronta = { mes: mesSel, turno: turnoSel, incSemana: incSemana, incJornada: incJornada };
 
-            $('ptAllPdfBtnIniciar').disabled = true;
-            $('ptAllPdfBtnAbrir').style.display = 'none';
             $('ptAllPdfMes').disabled = true;
             $('ptAllPdfTurno').disabled = true;
             $('ptAllPdfIncSemana').disabled = true;
             $('ptAllPdfIncJornada').disabled = true;
-            $('ptAllPdfProgWrap').style.display = 'block';
 
-            cidades.forEach(function (c) { setCityStatus(c.id, '', 'Na fila...'); });
-
-            var total = cidades.length;
-            var concluidas = 0;
-            var resultados = new Array(total);
-            var idx = 0;
-
-            function atualizarProg() {
-                var pct = Math.round((concluidas / Math.max(1, total)) * 100);
-                $('ptAllPdfProgTxt').textContent = 'Consolidando mês ' + mesSel + ' — ' + concluidas + ' de ' + total + ' cidades';
-                $('ptAllPdfProgPct').textContent = pct + '%';
-                $('ptAllPdfProgBar').style.width = Math.max(4, pct) + '%';
-            }
-            atualizarProg();
-
-            async function worker() {
-                while (!cancelRef.cancelled) {
-                    var myIdx = idx++;
-                    if (myIdx >= total) break;
-                    var cidObj = cidades[myIdx];
-                    setCityStatus(cidObj.id, 'is-loading', '⏳ Carregando...');
-                    try {
-                        var dadosCid = await carregarMesCidadeParaPdf(cidObj.id, mesSel, cancelRef, function (st) {
-                            var ec = Number(st.etapas_concluidas || 0);
-                            var et = Number(st.etapas_total || 0);
-                            if (et > 0) {
-                                setCityStatus(cidObj.id, 'is-loading', '⏳ ' + ec + '/' + et + ' dias');
-                            }
-                        });
-                        if (cancelRef.cancelled) return;
-                        var qtdSet = (dadosCid && dadosCid.setores ? dadosCid.setores.length : 0);
-                        resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: dadosCid, erro: null };
-                        setCityStatus(cidObj.id, qtdSet > 0 ? 'is-ok' : 'is-warn', qtdSet > 0 ? ('✅ ' + qtdSet + ' setores') : '⚠️ Sem dados');
-                    } catch (err) {
-                        if (cancelRef.cancelled) return;
-                        resultados[myIdx] = { id: cidObj.id, nome: cidObj.nome, dados: null, erro: String(err && err.message ? err.message : err) };
-                        setCityStatus(cidObj.id, 'is-err', '❌ Erro');
-                    }
-                    concluidas++;
-                    atualizarProg();
-                }
-            }
-
-            // 2 workers em paralelo para rapidez sem sobrecarregar servidor
-            await Promise.all([worker(), worker()]);
-            if (cancelRef.cancelled) return;
-
-            resultadosProntos = resultados;
-            var okCount = resultados.filter(function (x) { return x && x.dados && (x.dados.setores || []).length > 0; }).length;
-            $('ptAllPdfProgTxt').textContent = 'Concluído! ' + okCount + ' de ' + total + ' cidades com dados no mês ' + mesSel + '.';
-            $('ptAllPdfProgPct').textContent = '100%';
-            $('ptAllPdfProgBar').style.width = '100%';
-            $('ptAllPdfBtnIniciar').style.display = 'none';
-            $('ptAllPdfBtnAbrir').style.display = 'inline-flex';
-            $('ptAllPdfBtnCancelar').textContent = 'Fechar';
-
-            // Tenta abrir automaticamente; se o navegador bloquear pop-up por ser assíncrono, o botão verde fica pronto
-            var abriu = abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta, true);
-            if (!abriu) {
-                $('ptAllPdfProgTxt').textContent = 'PDF pronto! Clique no botão verde abaixo para abrir e salvar.';
-            }
+            var todosIdxs = cidades.map(function (_, i) { return i; });
+            await executarIndices(todosIdxs, mesSel);
         });
     }
 
