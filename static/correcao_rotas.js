@@ -2806,12 +2806,16 @@
             '<button type="button" class="cr-btn-sec" id="btnSolConverterShpZip" style="border-color:#038242;color:#006331;">📦 Baixar Shape Rota (.zip)</button>' +
             '<button type="button" class="cr-btn-sec" id="btnSolConverterSetorZip" style="border-color:#0284C7;color:#0369A1;">🗺️ Baixar Shape Setor (.zip)</button>' +
             '<button type="button" class="cr-btn" id="btnSolPublicarInlog" style="padding:8px 14px;font-size:0.80rem;">🚀 Converter, Atualizar Sistema e Publicar na Inlog</button>' +
+            '<button type="button" class="cr-btn-sec" id="btnSolFinalizarTarefa" style="display:none;background:#DC2626;border-color:#B91C1C;color:#FFFFFF;font-weight:800;padding:8px 14px;font-size:0.80rem;">🛑 Finalizar Tarefa</button>' +
             '<span id="solGpkgZipExtraWrap"></span>' +
             '</div>' +
             '<div id="solGpkgProgressWrap" class="sol-gpkg-progress-wrap" style="display:none;">' +
-            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
             '<strong id="solGpkgProgEtapa">Preparando...</strong>' +
+            '<div style="display:flex;align-items:center;gap:8px;">' +
             '<strong id="solGpkgProgPct" style="color:#34D399;">0%</strong>' +
+            '<button type="button" class="cr-btn-sec" id="btnSolFinalizarTarefaProg" style="display:none;background:#EF4444;border-color:#DC2626;color:#FFFFFF;font-weight:800;padding:3px 9px;font-size:0.72rem;">🛑 Finalizar Tarefa</button>' +
+            '</div>' +
             '</div>' +
             '<div class="sol-gpkg-bar-track"><div class="sol-gpkg-bar-fill" id="solGpkgProgBar"></div></div>' +
             '<div class="sol-gpkg-logs" id="solGpkgProgLogs"></div>' +
@@ -3298,6 +3302,8 @@
                 var lista = validarListaGpkg(true);
                 if (!lista) return;
                 var btn = this;
+                var btnEmerg = $('btnSolFinalizarTarefa');
+                var btnEmergProg = $('btnSolFinalizarTarefaProg');
                 executandoFila = true;
                 btn.disabled = true;
                 var total = lista.length;
@@ -3310,6 +3316,20 @@
                 var linksGlobaisHtml = [];
                 var concluidosOk = 0;
                 var concluidosErro = 0;
+                var cancelarFilaSolicitado = false;
+                var activeJobId = null;
+                var activeResolve = null;
+                var agenteDetectadoNaFila = false;
+
+                function setEmergenciaVisivel(visivel) {
+                    [btnEmerg, btnEmergProg].forEach(function (b) {
+                        if (!b) return;
+                        b.style.display = visivel ? 'inline-flex' : 'none';
+                        b.disabled = false;
+                        b.textContent = '🛑 Finalizar Tarefa';
+                    });
+                }
+                setEmergenciaVisivel(true);
 
                 function renderLogs(logsItemAtual) {
                     if ($('solGpkgProgLogs')) {
@@ -3318,6 +3338,44 @@
                         $('solGpkgProgLogs').scrollTop = $('solGpkgProgLogs').scrollHeight;
                     }
                 }
+
+                function acionarEmergencia() {
+                    if (!executandoFila || cancelarFilaSolicitado) return;
+                    cancelarFilaSolicitado = true;
+                    [btnEmerg, btnEmergProg].forEach(function (b) {
+                        if (b) { b.disabled = true; b.textContent = '⏳ Parando...'; }
+                    });
+                    if (_gpkgPollTimer) { clearInterval(_gpkgPollTimer); _gpkgPollTimer = null; }
+                    logsGlobais.push('\n🛑 [EMERGÊNCIA] Finalizando tarefa e encerrando processos no terminal...');
+                    renderLogs([]);
+
+                    var reqs = [
+                        fetch('/api/correcao-rotas/publicar-cancelar', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ job_id: activeJobId || '' })
+                        }).catch(function () {})
+                    ];
+                    if (agenteDetectadoNaFila) {
+                        reqs.push(
+                            fetch('http://127.0.0.1:18765/encerrar-sessao', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: '{}'
+                            }).catch(function () {})
+                        );
+                    }
+                    Promise.all(reqs).finally(function () {
+                        if (typeof activeResolve === 'function') {
+                            var fn = activeResolve;
+                            activeResolve = null;
+                            fn();
+                        }
+                    });
+                }
+
+                if (btnEmerg) btnEmerg.onclick = acionarEmergencia;
+                if (btnEmergProg) btnEmergProg.onclick = acionarEmergencia;
 
                 function checarAgenteGisLocal(precisaGis) {
                     var ehLocal = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
@@ -3332,6 +3390,28 @@
 
                 function executarUmItem(params, idx) {
                     return new Promise(function (resolve) {
+                        var finalizado = false;
+                        function concluirItem() {
+                            if (finalizado) return;
+                            finalizado = true;
+                            activeResolve = null;
+                            activeJobId = null;
+                            resolve();
+                        }
+                        activeResolve = concluirItem;
+
+                        if (cancelarFilaSolicitado) {
+                            params.status = 'erro';
+                            renderizarFilaGpkg();
+                            concluirItem();
+                            return;
+                        }
+
+                        var temProximoGis = false;
+                        for (var k = idx + 1; k < total; k++) {
+                            if (lista[k] && lista[k].atualizar_setor_gis) { temProximoGis = true; break; }
+                        }
+
                         var pref = total > 1 ? ('[' + (idx + 1) + '/' + total + ' · ' + params.file.name + '] ') : '';
                         params.status = 'rodando';
                         renderizarFilaGpkg();
@@ -3350,10 +3430,13 @@
                         renderLogs([]);
 
                         blobParaBase64(params.file).then(function (b64) {
+                            if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                             return checarAgenteGisLocal(params.atualizar_setor_gis).then(function (agenteAtivo) {
+                                if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                                 if (!agenteAtivo) {
                                     return { b64: b64, atualizarNoServidor: params.atualizar_setor_gis };
                                 }
+                                agenteDetectadoNaFila = true;
                                 setProg(15, 'Agente local Windows detectado! Gerando Shape do Setor para GIS Eyes...');
                                 logsPreAgente.push('[Agente Local] 🖥️ Agente Windows (127.0.0.1:18765) detectado. Gerando Shape do Setor...');
                                 renderLogs(logsPreAgente);
@@ -3371,6 +3454,7 @@
                                         sincronizar_inlog: true
                                     })
                                 }).then(function (r) { return r.json(); }).then(function (convSetor) {
+                                    if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                                     if (!convSetor || !convSetor.sucesso || !convSetor.zip_base64) {
                                         throw new Error((convSetor && convSetor.erro) || 'Falha ao gerar Shapefile do Setor.');
                                     }
@@ -3378,7 +3462,7 @@
                                         convSetor.logs_sync.forEach(function (l) { logsPreAgente.push('[SetoresBack] ' + l); });
                                     }
                                     setProg(30, 'Executando clientetvt4.exe (GIS Eyes) no seu computador Windows...');
-                                    logsPreAgente.push('[Agente Local] 🚀 Enviando ' + (convSetor.zip_filename || 'setor.zip') + ' para clientetvt4.exe...');
+                                    logsPreAgente.push('[Agente Local] 🚀 Enviando ' + (convSetor.zip_filename || 'setor.zip') + ' para clientetvt4.exe' + (temProximoGis ? ' (mantendo aberto para o próximo)' : '') + '...');
                                     renderLogs(logsPreAgente);
 
                                     return fetch('http://127.0.0.1:18765/atualizar-setor', {
@@ -3387,9 +3471,11 @@
                                         body: JSON.stringify({
                                             zip_setor_base64: convSetor.zip_base64,
                                             zip_filename: convSetor.zip_filename || '',
-                                            contrato_id: params.contrato_id
+                                            contrato_id: params.contrato_id,
+                                            manter_aberto: temProximoGis
                                         })
                                     }).then(function (r) { return r.json(); }).then(function (agRes) {
+                                        if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                                         if (agRes && Array.isArray(agRes.logs)) {
                                             agRes.logs.forEach(function (l) { logsPreAgente.push('[Agente Local] ' + l); });
                                         }
@@ -3426,6 +3512,7 @@
                                 });
                             });
                         }).then(function (ctx) {
+                            if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                             return fetch('/api/correcao-rotas/publicar-gpkg-inlog', {
                                 method: 'POST',
                                 headers: { 'Content-Type': 'application/json' },
@@ -3438,18 +3525,27 @@
                                     rota_nome: params.rota_nome,
                                     apelido_rota: params.apelido_rota,
                                     atualizar_setor_gis: ctx.atualizarNoServidor,
+                                    manter_giseyes_aberto: temProximoGis,
                                     atualizar_local: params.atualizar_local,
                                     publicar_inlog: params.publicar_inlog,
                                     sol_id: params.sol_id
                                 })
                             }).then(function (r) { return r.json(); });
                         }).then(function (startRes) {
+                            if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                             if (!startRes || !startRes.sucesso || !startRes.job_id) {
                                 throw new Error((startRes && startRes.erro) || 'falha ao iniciar publicação');
                             }
                             var jobId = startRes.job_id;
+                            activeJobId = jobId;
                             if (_gpkgPollTimer) clearInterval(_gpkgPollTimer);
                             _gpkgPollTimer = setInterval(function () {
+                                if (cancelarFilaSolicitado) {
+                                    clearInterval(_gpkgPollTimer);
+                                    _gpkgPollTimer = null;
+                                    concluirItem();
+                                    return;
+                                }
                                 fetch('/api/correcao-rotas/publicar-status?job_id=' + encodeURIComponent(jobId))
                                     .then(function (r) { return r.json(); })
                                     .then(function (st) {
@@ -3457,7 +3553,7 @@
                                         setProg(Number(st.progresso || 0), st.etapa_atual || '');
                                         renderLogs(logsPreAgente.concat(st.logs || []));
 
-                                        if (st.status === 'CONCLUIDO' || st.status === 'ERRO') {
+                                        if (st.status === 'CONCLUIDO' || st.status === 'ERRO' || st.status === 'CANCELADO') {
                                             clearInterval(_gpkgPollTimer);
                                             _gpkgPollTimer = null;
                                             logsGlobais = logsGlobais.concat(logsPreAgente, st.logs || []);
@@ -3479,10 +3575,10 @@
                                             } else {
                                                 params.status = 'erro';
                                                 concluidosErro++;
-                                                logsGlobais.push('[ERRO] ' + params.file.name + ': ' + (st.erro || 'falha desconhecida'));
+                                                logsGlobais.push('[' + (st.status === 'CANCELADO' ? 'CANCELADO' : 'ERRO') + '] ' + params.file.name + ': ' + (st.erro || 'falha desconhecida'));
                                             }
                                             renderizarFilaGpkg();
-                                            resolve();
+                                            concluirItem();
                                         }
                                     })
                                     .catch(function () {});
@@ -3490,47 +3586,66 @@
                         }).catch(function (e) {
                             params.status = 'erro';
                             concluidosErro++;
-                            logsGlobais = logsGlobais.concat(logsPreAgente, ['[ERRO] ' + params.file.name + ': ' + e.message]);
+                            if (!e || e.message !== 'CANCELADO_USUARIO') {
+                                logsGlobais = logsGlobais.concat(logsPreAgente, ['[ERRO] ' + params.file.name + ': ' + (e ? e.message : 'erro')]);
+                            }
                             renderLogs([]);
                             renderizarFilaGpkg();
-                            resolve();
+                            concluirItem();
                         });
                     });
                 }
 
+                function finalizarFilaUi() {
+                    executandoFila = false;
+                    btn.disabled = false;
+                    setEmergenciaVisivel(false);
+                    atualizarLabelsBotoes();
+
+                    // Garante encerramento de qualquer sessão GIS Eyes pendente no servidor/agente ao fim da fila
+                    fetch('/api/correcao-rotas/giseyes-encerrar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {});
+                    if (agenteDetectadoNaFila) {
+                        fetch('http://127.0.0.1:18765/encerrar-sessao', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {});
+                    }
+
+                    if (cancelarFilaSolicitado) {
+                        if ($('solGpkgProgEtapa')) $('solGpkgProgEtapa').textContent = '🛑 Tarefa finalizada pelo usuário (' + concluidosOk + ' concluído(s) antes da parada).';
+                        crToast('Tarefa finalizada pelo usuário.');
+                        return;
+                    }
+                    if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '100%';
+                    if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '100%';
+                    if ($('solGpkgProgEtapa')) {
+                        $('solGpkgProgEtapa').textContent = total > 1
+                            ? ('Fila finalizada: ' + concluidosOk + ' concluído(s)' + (concluidosErro ? (', ' + concluidosErro + ' erro(s)') : '') + '.')
+                            : (concluidosOk ? 'Concluído com sucesso!' : 'Finalizado com erro.');
+                    }
+                    if (concluidosOk > 0) {
+                        crToast(total > 1
+                            ? ('Fila finalizada: ' + concluidosOk + '/' + total + ' rota(s) publicada(s)!')
+                            : 'Rota convertida e publicada com sucesso!');
+                        if ($('solSelectNovoStatus') && concluidosErro === 0) $('solSelectNovoStatus').value = 'CONCLUIDA';
+                        atualizarBadgePendentesAdmin();
+                        if (solId && concluidosErro === 0) {
+                            var cardItem = document.querySelector('#solListaContainer .sol-card-item[data-id="' + solId + '"] .sol-status-pill');
+                            if (cardItem) {
+                                cardItem.className = 'sol-status-pill sol-status-CONCLUIDA';
+                                cardItem.textContent = 'Concluída';
+                            }
+                        }
+                        var algumaLocal = lista.some(function (it) { return it.atualizar_local && it.status === 'ok'; });
+                        if (algumaLocal && window.__SISTEMA_LC__) {
+                            var btnRef = document.getElementById('btnAtualizar');
+                            if (btnRef) btnRef.click();
+                        }
+                    } else {
+                        crToast('Erro na automação — verifique o log abaixo.');
+                    }
+                }
+
                 function rodarProximo(i) {
-                    if (i >= total) {
-                        executandoFila = false;
-                        btn.disabled = false;
-                        atualizarLabelsBotoes();
-                        if ($('solGpkgProgPct')) $('solGpkgProgPct').textContent = '100%';
-                        if ($('solGpkgProgBar')) $('solGpkgProgBar').style.width = '100%';
-                        if ($('solGpkgProgEtapa')) {
-                            $('solGpkgProgEtapa').textContent = total > 1
-                                ? ('Fila finalizada: ' + concluidosOk + ' concluído(s)' + (concluidosErro ? (', ' + concluidosErro + ' erro(s)') : '') + '.')
-                                : (concluidosOk ? 'Concluído com sucesso!' : 'Finalizado com erro.');
-                        }
-                        if (concluidosOk > 0) {
-                            crToast(total > 1
-                                ? ('Fila finalizada: ' + concluidosOk + '/' + total + ' rota(s) publicada(s)!')
-                                : 'Rota convertida e publicada com sucesso!');
-                            if ($('solSelectNovoStatus') && concluidosErro === 0) $('solSelectNovoStatus').value = 'CONCLUIDA';
-                            atualizarBadgePendentesAdmin();
-                            if (solId && concluidosErro === 0) {
-                                var cardItem = document.querySelector('#solListaContainer .sol-card-item[data-id="' + solId + '"] .sol-status-pill');
-                                if (cardItem) {
-                                    cardItem.className = 'sol-status-pill sol-status-CONCLUIDA';
-                                    cardItem.textContent = 'Concluída';
-                                }
-                            }
-                            var algumaLocal = lista.some(function (it) { return it.atualizar_local && it.status === 'ok'; });
-                            if (algumaLocal && window.__SISTEMA_LC__) {
-                                var btnRef = document.getElementById('btnAtualizar');
-                                if (btnRef) btnRef.click();
-                            }
-                        } else {
-                            crToast('Erro na automação — verifique o log abaixo.');
-                        }
+                    if (cancelarFilaSolicitado || i >= total) {
+                        finalizarFilaUi();
                         return;
                     }
                     executarUmItem(lista[i], i).then(function () { rodarProximo(i + 1); });

@@ -5697,6 +5697,7 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 atualizar_local = bool(dados.get("atualizar_local", True))
                 publicar_inlog = bool(dados.get("publicar_inlog", True))
                 atualizar_setor_gis = bool(dados.get("atualizar_setor_gis", True))
+                manter_giseyes_aberto = bool(dados.get("manter_giseyes_aberto", False))
                 sol_id = str(dados.get("sol_id") or "").strip() or None
 
                 job = inlog_editor_rotas.iniciar_job_publicacao_inlog(
@@ -5710,6 +5711,7 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                     atualizar_local=atualizar_local,
                     publicar_inlog=publicar_inlog,
                     atualizar_setor_gis=atualizar_setor_gis,
+                    manter_giseyes_aberto=manter_giseyes_aberto,
                     sol_id=sol_id,
                     atualizar_local_fn=correcao_rotas.atualizar_rota_planejada_local,
                     concluir_solicitacao_fn=correcao_rotas.concluir_solicitacao_com_nota,
@@ -5717,6 +5719,23 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"sucesso": True, **job})
             except Exception as e:
                 self._send_json({"sucesso": False, "erro": str(e)}, status=400)
+            return
+
+        if path == "/api/correcao-rotas/publicar-cancelar":
+            try:
+                job_id = str(dados.get("job_id") or "").strip() or None
+                res_can = inlog_editor_rotas.cancelar_job_publicacao(job_id)
+                self._send_json(res_can)
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=500)
+            return
+
+        if path == "/api/correcao-rotas/giseyes-encerrar":
+            try:
+                res_enc = inlog_editor_rotas.encerrar_sessao_giseyes()
+                self._send_json(res_enc)
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=500)
             return
 
         if path in ("/api/rotas/inlog/deduplicar_setor", "/api/correcao-rotas/deduplicar-setor-inlog"):

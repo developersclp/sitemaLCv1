@@ -101,6 +101,14 @@ _MALHA_BAIRRO_LOCK = threading.Lock()
 
 _PUBLICACAO_JOBS: Dict[str, Dict[str, Any]] = {}
 _PUBLICACAO_LOCK = threading.Lock()
+_PUBLICACAO_CANCEL_EVENTS: Dict[str, threading.Event] = {}
+
+_GISEYES_SESSION_LOCK = threading.Lock()
+_GISEYES_SESSION: Dict[str, Any] = {
+    "proc": None,
+    "pid": None,
+    "main_hwnd": None,
+}
 
 
 _SECTOR_CLUSTER_BUFFER_MULT = 0.75
@@ -1633,6 +1641,27 @@ def _preparar_shape_setor_em_downloads(
     yield zip_dl_path, shp_dl_path
 
 
+def encerrar_sessao_giseyes() -> Dict[str, Any]:
+    """Encerra imediatamente qualquer processo clientetvt4.exe mantido em sessão persistente."""
+    encerrado = False
+    with _GISEYES_SESSION_LOCK:
+        proc = _GISEYES_SESSION.get("proc")
+        _GISEYES_SESSION["proc"] = None
+        _GISEYES_SESSION["pid"] = None
+        _GISEYES_SESSION["main_hwnd"] = None
+    if proc is not None and proc.poll() is None:
+        encerrado = True
+        try:
+            proc.terminate()
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return {"sucesso": True, "encerrado": encerrado}
+
+
 def atualizar_setor_clientetvt4(
     zip_setor_bytes: bytes,
     contrato_id: str,
@@ -1641,15 +1670,22 @@ def atualizar_setor_clientetvt4(
     usuario: str = GISEYES_DEFAULT_USER,
     senha: str = GISEYES_DEFAULT_PASS,
     log_cb: Optional[Callable[[str], None]] = None,
+    manter_aberto: bool = False,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """
-    Abre o clientetvt4.exe (GIS Eyes), faz login, abre Cadastros -> GIS -> Importador,
+    Abre o clientetvt4.exe (GIS Eyes) — ou reutiliza a sessão já aberta e logada em lote —,
+    abre Cadastros -> GIS -> Importador (se ainda não estiver aberto),
     carrega o Shapefile do setor, mapeia os combos (DOMICILIAR F2 para Cuiabá, DOMICILIAR F1
     para as demais cidades) e executa Processar para substituir o setor no servidor.
     """
     def _log(msg: str) -> None:
         if log_cb:
             log_cb(msg)
+
+    def _chk_cancel() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Tarefa interrompida pelo usuário (botão de emergência).")
 
     if os.name != "nt" or sys.platform != "win32":
         raise RuntimeError(
@@ -1754,161 +1790,199 @@ def atualizar_setor_clientetvt4(
                 raise RuntimeError(f"Coluna '{col_name}' ausente no Shapefile de setor gerado.")
             return len(dbf_cols) - 1 - dbf_cols.index(col_name)
 
-        _log(f"🖥️ Abrindo GIS Eyes ({os.path.basename(exe_path)}) e conectando como {empresa}/{usuario}...")
+        _chk_cancel()
         proc: Optional[subprocess.Popen] = None
+        pid: Optional[int] = None
+        main_hwnd: Optional[int] = None
+        reutilizado = False
+        sucesso_exec = False
+
+        with _GISEYES_SESSION_LOCK:
+            sess_proc = _GISEYES_SESSION.get("proc")
+            sess_pid = _GISEYES_SESSION.get("pid")
+            sess_hwnd = _GISEYES_SESSION.get("main_hwnd")
+            if (
+                sess_proc is not None
+                and sess_proc.poll() is None
+                and sess_pid
+                and sess_hwnd
+                and user32.IsWindow(sess_hwnd)
+            ):
+                proc = sess_proc
+                pid = int(sess_pid)
+                main_hwnd = int(sess_hwnd)
+                reutilizado = True
+
         try:
-            proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path))
-            pid = proc.pid
+            if reutilizado:
+                _log(f"⚡ Reaproveitando GIS Eyes já aberto e logado (PID {pid}) — sem fechar nem relogar...")
+            else:
+                _log(f"🖥️ Abrindo GIS Eyes ({os.path.basename(exe_path)}) e conectando como {empresa}/{usuario}...")
+                proc = subprocess.Popen([exe_path], cwd=os.path.dirname(exe_path))
+                pid = proc.pid
 
-            # 1. Aguardar tela de Login (TfrmLoginSistema)
-            login_hwnd = None
-            main_hwnd = None
-            for _ in range(40):
-                if proc.poll() is not None:
-                    raise RuntimeError("clientetvt4.exe encerrou inesperadamente durante a abertura.")
-                time.sleep(1.0)
-                def _find_login(hwnd, _lp):
-                    nonlocal login_hwnd, main_hwnd
-                    p = _wt.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                    if p.value != pid:
+                # 1. Aguardar tela de Login (TfrmLoginSistema)
+                login_hwnd = None
+                main_hwnd = None
+                for _ in range(40):
+                    _chk_cancel()
+                    if proc.poll() is not None:
+                        raise RuntimeError("clientetvt4.exe encerrou inesperadamente durante a abertura.")
+                    time.sleep(1.0)
+                    def _find_login(hwnd, _lp):
+                        nonlocal login_hwnd, main_hwnd
+                        p = _wt.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value != pid:
+                            return True
+                        cls = _get_cls(hwnd)
+                        if cls == "TfrmPricipalClienteTVT4" and user32.IsWindowVisible(hwnd):
+                            main_hwnd = hwnd
+                        elif cls == "TfrmLoginSistema" and user32.IsWindowVisible(hwnd):
+                            login_hwnd = hwnd
                         return True
-                    cls = _get_cls(hwnd)
-                    if cls == "TfrmPricipalClienteTVT4" and user32.IsWindowVisible(hwnd):
-                        main_hwnd = hwnd
-                    elif cls == "TfrmLoginSistema" and user32.IsWindowVisible(hwnd):
-                        login_hwnd = hwnd
+                    user32.EnumWindows(WNDENUMPROC(_find_login), 0)
+                    if login_hwnd and main_hwnd:
+                        break
+
+                if not login_hwnd or not main_hwnd:
+                    raise RuntimeError("Tempo esgotado aguardando a tela de login (Entrada de Usuários) do GIS Eyes.")
+
+                l_children: List[Tuple[int, str, str, Tuple[int, int, int, int]]] = []
+                def _enum_login(ch, _lp):
+                    l_children.append((ch, _get_cls(ch), _get_text(ch), _get_rect(ch)))
                     return True
-                user32.EnumWindows(WNDENUMPROC(_find_login), 0)
-                if login_hwnd and main_hwnd:
-                    break
+                user32.EnumChildWindows(login_hwnd, WNDENUMPROC(_enum_login), 0)
+                edits = sorted([c for c in l_children if c[1] == "TbsSkinEdit"], key=lambda x: x[3][1])
+                pwds = [c for c in l_children if c[1] == "TbsSkinPasswordEdit"]
+                ok_btns = [c for c in l_children if c[1] == "TbsSkinButton" and "OK" in c[2].upper()]
+                if len(edits) < 2 or not pwds or not ok_btns:
+                    raise RuntimeError("Controles da tela de login do GIS Eyes não reconhecidos.")
 
-            if not login_hwnd or not main_hwnd:
-                raise RuntimeError("Tempo esgotado aguardando a tela de login (Entrada de Usuários) do GIS Eyes.")
+                _type_edit(edits[0][0], empresa)
+                _type_edit(edits[1][0], usuario)
+                _type_edit(pwds[0][0], senha)
+                _click(ok_btns[0][0])
 
-            l_children: List[Tuple[int, str, str, Tuple[int, int, int, int]]] = []
-            def _enum_login(ch, _lp):
-                l_children.append((ch, _get_cls(ch), _get_text(ch), _get_rect(ch)))
-                return True
-            user32.EnumChildWindows(login_hwnd, WNDENUMPROC(_enum_login), 0)
-            edits = sorted([c for c in l_children if c[1] == "TbsSkinEdit"], key=lambda x: x[3][1])
-            pwds = [c for c in l_children if c[1] == "TbsSkinPasswordEdit"]
-            ok_btns = [c for c in l_children if c[1] == "TbsSkinButton" and "OK" in c[2].upper()]
-            if len(edits) < 2 or not pwds or not ok_btns:
-                raise RuntimeError("Controles da tela de login do GIS Eyes não reconhecidos.")
-
-            _type_edit(edits[0][0], empresa)
-            _type_edit(edits[1][0], usuario)
-            _type_edit(pwds[0][0], senha)
-            _click(ok_btns[0][0])
-
-            # 2. Aguardar conclusão do login e sumiço de TfrmAguarde
-            logged_ok = False
-            for _ in range(30):
-                time.sleep(1.0)
-                st_texts: List[str] = []
-                def _enum_st(ch, _lp):
-                    if _get_cls(ch) == "TbsSkinStatusPanel":
-                        st_texts.append(_get_text(ch))
-                    return True
-                user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_enum_st), 0)
-                aguarde_or_login = False
-                err_popups: List[Tuple[int, str]] = []
-                def _chk_wait(hwnd, _lp):
-                    nonlocal aguarde_or_login
-                    p = _wt.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                    if p.value != pid or not user32.IsWindowVisible(hwnd):
+                # 2. Aguardar conclusão do login e sumiço de TfrmAguarde
+                logged_ok = False
+                for _ in range(30):
+                    _chk_cancel()
+                    time.sleep(1.0)
+                    st_texts: List[str] = []
+                    def _enum_st(ch, _lp):
+                        if _get_cls(ch) == "TbsSkinStatusPanel":
+                            st_texts.append(_get_text(ch))
                         return True
-                    cls = _get_cls(hwnd)
-                    if cls in ("TfrmAguarde", "TfrmLoginSistema"):
-                        aguarde_or_login = True
-                    elif cls == "TbsMessageForm":
-                        err_popups.append((hwnd, _get_text(hwnd)))
-                    return True
-                user32.EnumWindows(WNDENUMPROC(_chk_wait), 0)
-                if err_popups:
-                    raise RuntimeError(f"GIS Eyes exibiu alerta no login: {err_popups[0][1]}")
-                if not aguarde_or_login and any("LOCAR" in t.upper() for t in st_texts):
-                    logged_ok = True
-                    break
+                    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_enum_st), 0)
+                    aguarde_or_login = False
+                    err_popups: List[Tuple[int, str]] = []
+                    def _chk_wait(hwnd, _lp):
+                        nonlocal aguarde_or_login
+                        p = _wt.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value != pid or not user32.IsWindowVisible(hwnd):
+                            return True
+                        cls = _get_cls(hwnd)
+                        if cls in ("TfrmAguarde", "TfrmLoginSistema"):
+                            aguarde_or_login = True
+                        elif cls == "TbsMessageForm":
+                            err_popups.append((hwnd, _get_text(hwnd)))
+                        return True
+                    user32.EnumWindows(WNDENUMPROC(_chk_wait), 0)
+                    if err_popups:
+                        raise RuntimeError(f"GIS Eyes exibiu alerta no login: {err_popups[0][1]}")
+                    if not aguarde_or_login and any("LOCAR" in t.upper() for t in st_texts):
+                        logged_ok = True
+                        break
 
-            if not logged_ok:
-                raise RuntimeError("Login no GIS Eyes não completou dentro do tempo limite.")
+                if not logged_ok:
+                    raise RuntimeError("Login no GIS Eyes não completou dentro do tempo limite.")
 
-            _log(f"🔓 Login no GIS Eyes concluído ({empresa}/{usuario}). Abrindo Cadastros -> GIS -> Importador...")
-            time.sleep(0.8)
+                _log(f"🔓 Login no GIS Eyes concluído ({empresa}/{usuario}). Abrindo Cadastros -> GIS -> Importador...")
+                time.sleep(0.8)
 
-            # 3. Abrir Cadastros -> GIS -> Importador
-            menubar_hwnd = None
-            def _find_menu(ch, _lp):
-                nonlocal menubar_hwnd
-                if _get_cls(ch) == "TbsSkinMainMenuBar":
-                    menubar_hwnd = ch
-                return True
-            user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_find_menu), 0)
-            if not menubar_hwnd:
-                raise RuntimeError("Barra de menu principal do GIS Eyes não localizada.")
-
-            _click(menubar_hwnd, 70, 10)
-            time.sleep(0.7)
-            pop1 = None
-            pop1_rc = None
-            def _find_pop1(hwnd, _lp):
-                nonlocal pop1, pop1_rc
-                p = _wt.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow":
-                    pop1 = hwnd
-                    pop1_rc = _get_rect(hwnd)
-                return True
-            user32.EnumWindows(WNDENUMPROC(_find_pop1), 0)
-            if not pop1 or not pop1_rc:
-                raise RuntimeError("Menu 'Cadastros' do GIS Eyes não abriu.")
-
-            _click(pop1, (pop1_rc[2] - pop1_rc[0]) // 2, int((pop1_rc[3] - pop1_rc[1]) * 5.5 / 8))
-            time.sleep(0.7)
-
-            pop2 = None
-            pop2_rc = None
-            def _find_pop2(hwnd, _lp):
-                nonlocal pop2, pop2_rc
-                p = _wt.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow" and hwnd != pop1:
-                    pop2 = hwnd
-                    pop2_rc = _get_rect(hwnd)
-                return True
-            user32.EnumWindows(WNDENUMPROC(_find_pop2), 0)
-            if not pop2 or not pop2_rc:
-                raise RuntimeError("Submenu 'GIS' do GIS Eyes não abriu.")
-
-            _click(pop2, (pop2_rc[2] - pop2_rc[0]) // 2, 14)
-
-            # Aguardar TfrmImportadorShape e botões Abrir/Processar
-            btn_abrir = None
-            btn_processar = None
-            for _ in range(15):
-                time.sleep(0.5)
-                def _find_imp(ch, _lp):
-                    nonlocal btn_abrir, btn_processar
+            # 3. Verificar se Importador GIS já está aberto; se não estiver, abrir Cadastros -> GIS -> Importador
+            def _achar_botoes_importador() -> Tuple[Optional[int], Optional[int]]:
+                b_ab = None
+                b_pr = None
+                def _find_imp_now(ch, _lp):
+                    nonlocal b_ab, b_pr
                     if user32.IsWindowVisible(ch) and _get_cls(ch) == "TbsSkinButton":
                         t = _get_text(ch)
                         if t == "Abrir":
-                            btn_abrir = ch
+                            b_ab = ch
                         elif t == "Processar":
-                            btn_processar = ch
+                            b_pr = ch
                     return True
-                user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_find_imp), 0)
-                if btn_abrir and btn_processar:
-                    break
-            if not btn_abrir or not btn_processar:
-                raise RuntimeError("Tela do Importador GIS não abriu corretamente.")
+                user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_find_imp_now), 0)
+                return b_ab, b_pr
+
+            btn_abrir, btn_processar = _achar_botoes_importador()
+            if btn_abrir and btn_processar:
+                _log("📂 Tela do Importador GIS já aberta — selecionando próximo shapefile...")
+            else:
+                menubar_hwnd = None
+                def _find_menu(ch, _lp):
+                    nonlocal menubar_hwnd
+                    if _get_cls(ch) == "TbsSkinMainMenuBar":
+                        menubar_hwnd = ch
+                    return True
+                user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_find_menu), 0)
+                if not menubar_hwnd:
+                    raise RuntimeError("Barra de menu principal do GIS Eyes não localizada.")
+
+                _click(menubar_hwnd, 70, 10)
+                time.sleep(0.7)
+                pop1 = None
+                pop1_rc = None
+                def _find_pop1(hwnd, _lp):
+                    nonlocal pop1, pop1_rc
+                    p = _wt.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow":
+                        pop1 = hwnd
+                        pop1_rc = _get_rect(hwnd)
+                    return True
+                user32.EnumWindows(WNDENUMPROC(_find_pop1), 0)
+                if not pop1 or not pop1_rc:
+                    raise RuntimeError("Menu 'Cadastros' do GIS Eyes não abriu.")
+
+                _click(pop1, (pop1_rc[2] - pop1_rc[0]) // 2, int((pop1_rc[3] - pop1_rc[1]) * 5.5 / 8))
+                time.sleep(0.7)
+
+                pop2 = None
+                pop2_rc = None
+                def _find_pop2(hwnd, _lp):
+                    nonlocal pop2, pop2_rc
+                    p = _wt.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow" and hwnd != pop1:
+                        pop2 = hwnd
+                        pop2_rc = _get_rect(hwnd)
+                    return True
+                user32.EnumWindows(WNDENUMPROC(_find_pop2), 0)
+                if not pop2 or not pop2_rc:
+                    raise RuntimeError("Submenu 'GIS' do GIS Eyes não abriu.")
+
+                _click(pop2, (pop2_rc[2] - pop2_rc[0]) // 2, 14)
+
+                # Aguardar TfrmImportadorShape e botões Abrir/Processar
+                for _ in range(15):
+                    _chk_cancel()
+                    time.sleep(0.5)
+                    btn_abrir, btn_processar = _achar_botoes_importador()
+                    if btn_abrir and btn_processar:
+                        break
+                if not btn_abrir or not btn_processar:
+                    raise RuntimeError("Tela do Importador GIS não abriu corretamente.")
 
             # 4. Clicar em Abrir e enviar o .shp no diálogo #32770
+            _chk_cancel()
             _click(btn_abrir)
             dlg_hwnd = None
             for _ in range(15):
+                _chk_cancel()
                 time.sleep(0.5)
                 def _find_dlg(hwnd, _lp):
                     nonlocal dlg_hwnd
@@ -1942,9 +2016,11 @@ def atualizar_setor_clientetvt4(
             time.sleep(0.25)
             user32.SendMessageW(dlg_hwnd, WM_COMMAND, 1, btn_1)
 
-            # Aguardar diálogo fechar e Importador carregar o shapefile
+            # Aguardar diálogo fechar e Importador carregar o novo shapefile
+            shp_base_low = os.path.basename(shp_path).lower()
             loaded_shp = False
             for _ in range(20):
+                _chk_cancel()
                 time.sleep(0.5)
                 if not user32.IsWindowVisible(dlg_hwnd):
                     titles: List[str] = []
@@ -1953,7 +2029,7 @@ def atualizar_setor_clientetvt4(
                             titles.append(_get_text(ch))
                         return True
                     user32.EnumChildWindows(main_hwnd, WNDENUMPROC(_chk_imp), 0)
-                    if any(".shp" in t.lower() for t in titles):
+                    if any(shp_base_low in t.lower() or (not reutilizado and ".shp" in t.lower()) for t in titles):
                         loaded_shp = True
                         break
             if not loaded_shp:
@@ -1970,6 +2046,7 @@ def atualizar_setor_clientetvt4(
             if len(combos) < 8:
                 raise RuntimeError(f"Esperados 8 combos na aba Setores, encontrados {len(combos)}.")
 
+            _chk_cancel()
             _log(f"⚙️ Mapeando colunas do setor e configurando Operação '{operacao_nome}' no GIS Eyes...")
             _select_combo_index(pid, combos[0][0], _col_rev_idx("SETOR"))       # SETOR
             _select_combo_index(pid, combos[1][0], 0)                            # TIPO DO SETOR -> DOMICILIAR
@@ -1980,12 +2057,14 @@ def atualizar_setor_clientetvt4(
             _select_combo_index(pid, combos[7][0], operacao_idx)                 # OPERACAO
 
             # 6. Clicar em Processar e confirmar os diálogos TbsMessageForm
+            _chk_cancel()
             _log("🚀 Clicando em Processar no GIS Eyes para gravar o setor na base Inlog...")
             _click(btn_processar)
 
             mensagens_confirmadas: List[str] = []
             deadline = time.time() + 60.0
             while time.time() < deadline:
+                _chk_cancel()
                 time.sleep(0.8)
                 msgs_now: List[Tuple[int, str, Optional[int]]] = []
                 def _find_msgs(hwnd, _lp):
@@ -2026,23 +2105,44 @@ def atualizar_setor_clientetvt4(
             if not mensagens_confirmadas:
                 raise RuntimeError("Tempo esgotado aguardando confirmação final após clicar em Processar no GIS Eyes.")
 
+            sucesso_exec = True
             _log(f"✅ Setor atualizado com sucesso no GIS Eyes (Operação: {operacao_nome})!")
             return {
                 "sucesso": True,
                 "operacao": operacao_nome,
                 "shp_arquivo": os.path.basename(shp_path),
                 "mensagens": mensagens_confirmadas,
+                "reutilizado": reutilizado,
             }
         finally:
-            if proc and proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=4)
-                except Exception:
+            deve_manter = (
+                manter_aberto
+                and sucesso_exec
+                and proc is not None
+                and proc.poll() is None
+                and not (cancel_event is not None and cancel_event.is_set())
+            )
+            if deve_manter:
+                with _GISEYES_SESSION_LOCK:
+                    _GISEYES_SESSION["proc"] = proc
+                    _GISEYES_SESSION["pid"] = pid
+                    _GISEYES_SESSION["main_hwnd"] = main_hwnd
+                _log("📌 GIS Eyes mantido aberto e logado para o próximo setor da fila.")
+            else:
+                with _GISEYES_SESSION_LOCK:
+                    if _GISEYES_SESSION.get("proc") is proc:
+                        _GISEYES_SESSION["proc"] = None
+                        _GISEYES_SESSION["pid"] = None
+                        _GISEYES_SESSION["main_hwnd"] = None
+                if proc and proc.poll() is None:
                     try:
-                        proc.kill()
+                        proc.terminate()
+                        proc.wait(timeout=4)
                     except Exception:
-                        pass
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
 
 
 # ==============================================================================
@@ -3073,6 +3173,7 @@ def iniciar_job_publicacao_inlog(
     atualizar_local: bool = True,
     publicar_inlog: bool = True,
     atualizar_setor_gis: bool = True,
+    manter_giseyes_aberto: bool = False,
     sol_id: Optional[str] = None,
     usuario_inlog: Optional[str] = None,
     senha_inlog: Optional[str] = None,
@@ -3080,12 +3181,15 @@ def iniciar_job_publicacao_inlog(
     concluir_solicitacao_fn: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     job_id = f"pub_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    cancel_evt = threading.Event()
     with _PUBLICACAO_LOCK:
         # Limpeza leve de jobs antigos
         if len(_PUBLICACAO_JOBS) > 25:
             antigos = sorted(_PUBLICACAO_JOBS.keys())[:-20]
             for k in antigos:
                 _PUBLICACAO_JOBS.pop(k, None)
+                _PUBLICACAO_CANCEL_EVENTS.pop(k, None)
+        _PUBLICACAO_CANCEL_EVENTS[job_id] = cancel_evt
         _PUBLICACAO_JOBS[job_id] = {
             "job_id": job_id,
             "status": "EM_ANDAMENTO",
@@ -3100,8 +3204,13 @@ def iniciar_job_publicacao_inlog(
             "zip_setor_filename": None,
         }
 
+    def _checar_cancel() -> None:
+        if cancel_evt.is_set():
+            raise RuntimeError("Tarefa interrompida pelo usuário (botão de emergência).")
+
     def _runner():
         try:
+            _checar_cancel()
             _log_job(job_id, f"📦 Lendo .gpkg e convertendo para Shapefile da Rota ({setor_codigo})...")
             conv = converter_gpkg_para_shapefile_zip(
                 gpkg_bytes=gpkg_bytes,
@@ -3191,7 +3300,10 @@ def iniciar_job_publicacao_inlog(
                         contrato_id=contrato_id,
                         zip_filename=conv_setor["zip_filename"],
                         log_cb=lambda m: _log_job(job_id, m),
+                        manter_aberto=manter_giseyes_aberto,
+                        cancel_event=cancel_evt,
                     )
+                    _checar_cancel()
                     if client is not None:
                         try:
                             _log_job(job_id, f"🧹 Validando ausência de duplicatas pós-GIS Eyes para '{setor_codigo}'...")
@@ -3205,6 +3317,7 @@ def iniciar_job_publicacao_inlog(
                             _log_job(job_id, f"⚠️ Aviso na validação pós-GIS Eyes: {exc_pos}")
                 _atualizar_job(job_id, progresso=48)
 
+            _checar_cancel()
             res_local = None
             if atualizar_local and atualizar_local_fn:
                 _log_job(job_id, f"💾 Atualizando arquivo .gpkg em 'Rotas Planejadas' e reconstruindo malha de '{contrato_id}'...")
@@ -3216,6 +3329,7 @@ def iniciar_job_publicacao_inlog(
                     f"({res_local.get('n_segmentos', 0)} trechos na cidade).",
                 )
 
+            _checar_cancel()
             res_inlog = None
             if publicar_inlog and not eh_jaboatao_rascol:
                 if client is None:
@@ -3302,16 +3416,51 @@ def iniciar_job_publicacao_inlog(
             )
             _log_job(job_id, "🎉 Fluxo completo finalizado com sucesso!")
         except Exception as exc:
-            _log_job(job_id, f"❌ Erro: {exc}")
-            _atualizar_job(
-                job_id,
-                status="ERRO",
-                erro=str(exc),
-                etapa_atual=f"Erro: {exc}",
-            )
+            if cancel_evt.is_set():
+                _log_job(job_id, "🛑 Tarefa finalizada pelo usuário (emergência).")
+                _atualizar_job(
+                    job_id,
+                    status="CANCELADO",
+                    erro="Tarefa finalizada pelo usuário.",
+                    etapa_atual="🛑 Tarefa finalizada pelo usuário.",
+                )
+            else:
+                _log_job(job_id, f"❌ Erro: {exc}")
+                _atualizar_job(
+                    job_id,
+                    status="ERRO",
+                    erro=str(exc),
+                    etapa_atual=f"Erro: {exc}",
+                )
 
     threading.Thread(target=_runner, daemon=True).start()
     return {"job_id": job_id, "status": "EM_ANDAMENTO"}
+
+
+def cancelar_job_publicacao(job_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Botão de emergência: interrompe o job ativo (ou todos os jobs em andamento)
+    e encerra imediatamente qualquer processo GIS Eyes (clientetvt4.exe) aberto.
+    """
+    alvos: List[str] = []
+    with _PUBLICACAO_LOCK:
+        if job_id and job_id in _PUBLICACAO_JOBS:
+            alvos = [job_id]
+        else:
+            alvos = [jid for jid, j in _PUBLICACAO_JOBS.items() if j.get("status") == "EM_ANDAMENTO"]
+        for jid in alvos:
+            evt = _PUBLICACAO_CANCEL_EVENTS.get(jid)
+            if evt is not None:
+                evt.set()
+            job = _PUBLICACAO_JOBS.get(jid)
+            if job and job.get("status") == "EM_ANDAMENTO":
+                job["status"] = "CANCELADO"
+                job["erro"] = "Tarefa finalizada pelo usuário."
+                job["etapa_atual"] = "🛑 Tarefa finalizada pelo usuário."
+                ts = datetime.now().strftime("%H:%M:%S")
+                job["logs"].append(f"[{ts}] 🛑 Finalização de emergência solicitada pelo usuário.")
+    res_gis = encerrar_sessao_giseyes()
+    return {"sucesso": True, "jobs_cancelados": alvos, "giseyes_encerrado": res_gis.get("encerrado", False)}
 
 
 def obter_status_job_publicacao(job_id: str) -> Optional[Dict[str, Any]]:
