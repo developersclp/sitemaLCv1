@@ -2807,6 +2807,7 @@
             '<button type="button" class="cr-btn-sec" id="btnSolConverterSetorZip" style="border-color:#0284C7;color:#0369A1;">🗺️ Baixar Shape Setor (.zip)</button>' +
             '<button type="button" class="cr-btn" id="btnSolPublicarInlog" style="padding:8px 14px;font-size:0.80rem;">🚀 Converter, Atualizar Sistema e Publicar na Inlog</button>' +
             '<button type="button" class="cr-btn-sec" id="btnSolFinalizarTarefa" style="display:none;background:#DC2626;border-color:#B91C1C;color:#FFFFFF;font-weight:800;padding:8px 14px;font-size:0.80rem;">🛑 Finalizar Tarefa</button>' +
+            '<a class="cr-btn-sec" href="/api/correcao-rotas/agente-giseyes-zip" download="Agente_GIS_Eyes_Locar.zip" title="Baixar pacote .zip pronto com iniciar_agente_giseyes.bat para rodar no PC do trabalho" style="text-decoration:none;border-color:#475569;color:#334155;">💻 Baixar Agente GIS (.zip)</a>' +
             '<span id="solGpkgZipExtraWrap"></span>' +
             '</div>' +
             '<div id="solGpkgProgressWrap" class="sol-gpkg-progress-wrap" style="display:none;">' +

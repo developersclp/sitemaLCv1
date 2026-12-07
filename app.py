@@ -5082,6 +5082,44 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(zip_bytes)
             return
 
+        if path == "/api/correcao-rotas/agente-giseyes-zip":
+            try:
+                import io, zipfile
+                base_dir = os.path.dirname(os.path.abspath(__file__))
+                arq_py = os.path.join(base_dir, "agente_giseyes_local.py")
+                arq_bat = os.path.join(base_dir, "iniciar_agente_giseyes.bat")
+                if not os.path.isfile(arq_py) or not os.path.isfile(arq_bat):
+                    self._send_json({"sucesso": False, "erro": "Arquivos do agente local não encontrados no servidor."}, status=404)
+                    return
+                zbuf = io.BytesIO()
+                with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.write(arq_py, arcname="Agente_GIS_Eyes_Locar/agente_giseyes_local.py")
+                    zf.write(arq_bat, arcname="Agente_GIS_Eyes_Locar/iniciar_agente_giseyes.bat")
+                    leia_me = (
+                        "LOCAR - AGENTE LOCAL GIS EYES (clientetvt4.exe)\r\n"
+                        "================================================\r\n\r\n"
+                        "Como usar no PC do trabalho:\r\n"
+                        "1. Extraia toda a pasta 'Agente_GIS_Eyes_Locar' deste .zip.\r\n"
+                        "2. Dê um duplo clique em 'iniciar_agente_giseyes.bat'.\r\n"
+                        "3. Mantenha a janela preta aberta enquanto envia os setores no Sistema LC.\r\n\r\n"
+                        "Requisito: Python 3 instalado no Windows (https://www.python.org/downloads/)\r\n"
+                        "com a opção 'Add Python to PATH' marcada, e o GIS Eyes (clientetvt4.exe) no PC.\r\n"
+                    )
+                    zf.writestr("Agente_GIS_Eyes_Locar/LEIA-ME.txt", leia_me.encode("utf-8"))
+                zip_bytes = zbuf.getvalue()
+                fn = "Agente_GIS_Eyes_Locar.zip"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{fn}"')
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Content-Length", str(len(zip_bytes)))
+                self.end_headers()
+                self.wfile.write(zip_bytes)
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=500)
+            return
+
         # 3b. Listar Snapshots Gerados (Painel Central)
         if path == "/api/compartilhar/listar":
             cid_filtro = query.get("cidade", [None])[0]
