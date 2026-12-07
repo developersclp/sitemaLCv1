@@ -1277,8 +1277,8 @@
             '<div class="pt-allpdf-modal" role="dialog" aria-modal="true">',
             '  <div class="pt-allpdf-head">',
             '    <div>',
-            '      <h3>📚 PDF Mensal Consolidado — Todas as Cidades</h3>',
-            '      <p>Gera em um único PDF o <b>Tempo Médio × Dia da Semana</b> e o <b>Tempo de Jornada</b> de todas as ' + cidades.length + ' cidades.</p>',
+            '      <h3>📚 PDFs Mensais Separados — Todas as Cidades</h3>',
+            '      <p>Gera <b>2 arquivos PDF individuais por cidade</b> (<b>Tempo Médio × Dia da Semana</b> e <b>Tempo de Jornada</b>) organizados em um pacote <b>.zip</b> para todas as ' + cidades.length + ' cidades.</p>',
             '    </div>',
             '    <button type="button" class="pt-allpdf-close" id="ptAllPdfBtnX" title="Fechar">✕</button>',
             '  </div>',
@@ -1321,8 +1321,8 @@
             '  <div class="pt-allpdf-foot">',
             '    <button type="button" class="pt-btn" id="ptAllPdfBtnCancelar">Cancelar</button>',
             '    <button type="button" class="pt-btn" id="ptAllPdfBtnRetry" style="display:none;background:#FEF2F2;color:#B91C1C;border-color:#FCA5A5;">↻ Reprocessar com erro</button>',
-            '    <button type="button" class="pt-btn pt-btn-primary" id="ptAllPdfBtnIniciar">🚀 Carregar Todas e Gerar PDF</button>',
-            '    <button type="button" class="pt-btn pt-btn-pdf-ready" id="ptAllPdfBtnAbrir" style="display:none;">🖨️ Abrir / Salvar PDF Consolidado</button>',
+            '    <button type="button" class="pt-btn pt-btn-primary" id="ptAllPdfBtnIniciar">🚀 Carregar Todas e Baixar PDFs (.zip)</button>',
+            '    <button type="button" class="pt-btn pt-btn-pdf-ready" id="ptAllPdfBtnAbrir" style="display:none;">📦 Baixar ZIP (PDFs Separados)</button>',
             '  </div>',
             '</div>'
         ].join('');
@@ -1349,11 +1349,27 @@
             if (ev.target === bd) fechar();
         });
 
-        $('ptAllPdfBtnAbrir').addEventListener('click', function () {
-            if (resultadosProntos && cfgPronta) {
-                abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta);
+        async function dispararDownloadZip() {
+            if (!resultadosProntos || !cfgPronta) return;
+            var btnAb = $('ptAllPdfBtnAbrir');
+            var origTxt = btnAb.textContent;
+            btnAb.disabled = true;
+            btnAb.textContent = '⏳ Gerando arquivos PDF...';
+            $('ptAllPdfProgTxt').textContent = 'Gerando os arquivos PDF individuais (2 por cidade) e compactando em .zip...';
+            try {
+                var infoZip = await baixarZipPdfsTodasCidades(resultadosProntos, cfgPronta);
+                $('ptAllPdfProgTxt').textContent = '✅ Download iniciado! ' + infoZip.totalPdfs + ' arquivos PDF separados salvos em ' + infoZip.filename;
+            } catch (err) {
+                var msg = String(err && err.message ? err.message : err);
+                $('ptAllPdfProgTxt').textContent = '❌ Erro ao gerar ZIP: ' + msg;
+                alert('Erro ao gerar o pacote ZIP de PDFs: ' + msg);
+            } finally {
+                btnAb.disabled = false;
+                btnAb.textContent = origTxt;
             }
-        });
+        }
+
+        $('ptAllPdfBtnAbrir').addEventListener('click', dispararDownloadZip);
 
         var resultados = new Array(cidades.length);
 
@@ -1432,13 +1448,10 @@
             if (errIdxs.length > 0) {
                 $('ptAllPdfBtnRetry').style.display = 'inline-flex';
                 $('ptAllPdfBtnRetry').textContent = '↻ Reprocessar ' + errIdxs.length + ' com erro';
-                $('ptAllPdfProgTxt').textContent = okCount + ' de ' + total + ' cidades prontas (' + errIdxs.length + ' com erro — clique em Reprocessar ou abra o PDF assim mesmo).';
+                $('ptAllPdfProgTxt').textContent = okCount + ' de ' + total + ' cidades prontas (' + errIdxs.length + ' com erro — clique em Reprocessar ou baixe o ZIP assim mesmo).';
             } else {
-                $('ptAllPdfProgTxt').textContent = 'Concluído! ' + okCount + ' de ' + total + ' cidades com dados no mês ' + mesSel + '.';
-                var abriu = abrirPdfConsolidadoTodasCidades(resultadosProntos, cfgPronta, true);
-                if (!abriu) {
-                    $('ptAllPdfProgTxt').textContent = 'PDF pronto! Clique no botão verde abaixo para abrir e salvar.';
-                }
+                $('ptAllPdfProgTxt').textContent = 'Concluído! ' + okCount + ' de ' + total + ' cidades prontas. Gerando pacote ZIP com 2 PDFs por cidade...';
+                await dispararDownloadZip();
             }
         }
 
@@ -1473,6 +1486,86 @@
             var todosIdxs = cidades.map(function (_, i) { return i; });
             await executarIndices(todosIdxs, mesSel);
         });
+    }
+
+    async function baixarZipPdfsTodasCidades(resultados, cfg) {
+        var cidadesPayload = [];
+        (resultados || []).forEach(function (item) {
+            if (!item || !item.dados) return;
+            var d = item.dados;
+            var r = d.resumo || {};
+            var setoresSlim = (d.setores || []).map(function (s) {
+                return {
+                    codigo: s.codigo,
+                    turno: s.turno,
+                    dias_executados: s.dias_executados,
+                    dias_previstos: s.dias_previstos,
+                    pct_cobertura: s.pct_cobertura,
+                    tempo_efetivo_medio_s: s.tempo_efetivo_medio_s,
+                    duracao_janela_s: s.duracao_janela_s,
+                    hora_inicio_hhmm: s.hora_inicio_hhmm,
+                    hora_fim_hhmm: s.hora_fim_hhmm,
+                    por_dia_semana: s.por_dia_semana || {}
+                };
+            });
+            if (!setoresSlim.length) return;
+            cidadesPayload.push({
+                id: item.id,
+                nome: item.nome,
+                resumo: {
+                    contrato_id: r.contrato_id || item.id,
+                    contrato_nome: r.contrato_nome || item.nome,
+                    rotulo_periodo: r.rotulo_periodo || '',
+                    data_inicio_fmt: r.data_inicio_fmt || '',
+                    data_fim_fmt: r.data_fim_fmt || ''
+                },
+                setores: setoresSlim
+            });
+        });
+
+        if (!cidadesPayload.length) {
+            throw new Error('Nenhuma cidade com dados disponíveis para gerar os PDFs.');
+        }
+
+        var resp = await fetch('/api/painel-tempos/exportar-pdfs-zip', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                mes: cfg.mes,
+                turno: cfg.turno,
+                incSemana: cfg.incSemana,
+                incJornada: cfg.incJornada,
+                cidades: cidadesPayload
+            })
+        });
+
+        if (!resp.ok) {
+            var errMsg = 'HTTP ' + resp.status;
+            try {
+                var errJson = await resp.json();
+                if (errJson && errJson.erro) errMsg = errJson.erro;
+            } catch (_) {}
+            throw new Error(errMsg);
+        }
+
+        var totalPdfs = Number(resp.headers.get('X-Total-PDFs') || 0);
+        var cd = resp.headers.get('Content-Disposition') || '';
+        var mFn = cd.match(/filename="([^"]+)"/i);
+        var filename = (mFn && mFn[1]) ? mFn[1] : ('PDFs_Painel_Tempos_Todas_Cidades_' + cfg.mes + '.zip');
+
+        var blob = await resp.blob();
+        var url = window.URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(function () {
+            if (a.parentNode) a.parentNode.removeChild(a);
+            window.URL.revokeObjectURL(url);
+        }, 1500);
+
+        return { filename: filename, totalPdfs: totalPdfs || (cidadesPayload.length * ((cfg.incSemana ? 1 : 0) + (cfg.incJornada ? 1 : 0))) };
     }
 
     function abrirPdfConsolidadoTodasCidades(resultados, cfg, silenciosoPopup) {

@@ -31,6 +31,7 @@ import indicadores
 import inlog_editor_rotas
 import malha_rotas
 import painel_tempos
+import painel_tempos_pdf
 import snapshots
 from inlog_service import InlogService, formatar_placa_hifen, identificar_contrato
 from engine import HeatmapEngine
@@ -5549,6 +5550,26 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
 
         if (not is_admin) and (viewer_lock is not None or REQUIRE_ADMIN_LOGIN):
             self._send_json({"sucesso": False, "erro": "Ação bloqueada: sessão restrita ao modo visualização."}, status=403)
+            return
+
+        # 0b-tempos-zip. Exportar ZIP com PDFs individuais (2 por cidade: Tempo Médio + Tempo de Jornada)
+        if path == "/api/painel-tempos/exportar-pdfs-zip":
+            try:
+                zip_bytes, filename, total_pdfs = painel_tempos_pdf.gerar_zip_pdfs_todas_cidades(dados or {})
+                if total_pdfs <= 0:
+                    self._send_json({"sucesso": False, "erro": "Nenhuma cidade com setores para gerar PDF."}, status=400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("X-Total-PDFs", str(total_pdfs))
+                self.send_header("Content-Length", str(len(zip_bytes)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(zip_bytes)
+            except Exception as e:
+                print(f"[TEMPOS-PDF-ZIP] Erro ao gerar ZIP de PDFs: {e}")
+                self._send_json({"sucesso": False, "erro": f"Erro ao gerar pacote de PDFs: {e}"}, status=500)
             return
 
         # 0e. Gestão Administrativa de Solicitações de Correção de Rotas (somente Admin)
