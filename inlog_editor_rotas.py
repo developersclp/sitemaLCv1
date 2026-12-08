@@ -1090,9 +1090,23 @@ def _sector_build_full_name(contrato: str, nickname: str, labels: List[str]) -> 
 
 
 def _sector_detectar_turno(contrato_id: str, setor_codigo: str) -> str:
-    """Detecta turno (DIURNO/NOTURNO) olhando primeiro Rotas Planejadas e depois o prefixo."""
+    """
+    Detecta turno (DIURNO/NOTURNO).
+    Em Cuiabá segue estritamente a nomenclatura:
+      - DIURNO: sufixo V ou D (ex.: SCPV, SCIV, SCPD, SCID, SCDV, SCDD)
+      - NOTURNO: sufixo M ou N (ex.: SCPM, SCIM, SCDM, SCPN, SCIN, SCDN)
+    """
     cid = str(contrato_id or "").lower().strip()
     setor_norm = _norm_txt(setor_codigo)
+    pref_m = re.match(r"^(SC[A-Z]*)", setor_norm)
+    pref = pref_m.group(1) if pref_m else ""
+
+    if cid == "cuiaba" and pref and not pref.startswith("SCDOM"):
+        if pref.endswith(("M", "N")):
+            return "NOTURNO"
+        if pref.endswith(("V", "D")):
+            return "DIURNO"
+
     try:
         base_dir = malha_rotas.PASTA_ROTAS
         if os.path.isdir(base_dir):
@@ -1111,11 +1125,13 @@ def _sector_detectar_turno(contrato_id: str, setor_codigo: str) -> str:
                             return "DIURNO"
     except Exception:
         pass
-    pref_m = re.match(r"^(SC[A-Z]*)", setor_norm)
-    pref = pref_m.group(1) if pref_m else ""
-    if pref.endswith(("N", "V")) and not pref.startswith("SCDOM"):
+
+    if pref.endswith(("N", "M")) and not pref.startswith("SCDOM"):
         return "NOTURNO"
-    return "DIURNO"
+    if pref.endswith(("D", "V")):
+        return "DIURNO"
+    nom = malha_rotas.analisar_nomenclatura_setor(setor_codigo, contrato_id=cid)
+    return "NOTURNO" if nom.get("turno") == "NOTURNO" else "DIURNO"
 
 
 def _sector_format_frequency(setor_codigo: str, turno: str) -> str:
