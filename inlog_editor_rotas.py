@@ -2127,23 +2127,71 @@ def atualizar_setor_clientetvt4(
             _select_combo_index(pid, combos[5][0], _col_rev_idx("MACRO"))       # MACRO SETOR
             _select_combo_index(pid, combos[7][0], operacao_idx)                 # OPERACAO
 
-            # 6. Clicar em Processar e confirmar os diálogos TbsMessageForm
+            # 6. Garantir que nenhum popup de combo ficou aberto antes de clicar em Processar
             _chk_cancel()
+            pop_rest, _ = _find_popup_datalist(pid)
+            if pop_rest:
+                user32.PostMessageW(pop_rest, WM_KEYDOWN, 0x1B, 0)  # VK_ESCAPE
+                time.sleep(0.15)
+            try:
+                user32.SetForegroundWindow(main_hwnd)
+            except Exception:
+                pass
+            time.sleep(0.15)
+
+            # Clicar em Processar e confirmar os diálogos TbsMessageForm
             _log("🚀 Clicando em Processar no GIS Eyes para gravar o setor na base Inlog...")
             _click(btn_processar)
 
+            def _tem_aguarde_ativo() -> bool:
+                achou_ag = False
+                def _cb_ag(hwnd, _lp):
+                    nonlocal achou_ag
+                    p = _wt.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TfrmAguarde":
+                        achou_ag = True
+                    return True
+                user32.EnumWindows(WNDENUMPROC(_cb_ag), 0)
+                return achou_ag
+
             mensagens_confirmadas: List[str] = []
-            deadline = time.time() + 60.0
+            t_inicio_proc = time.time()
+            deadline = t_inicio_proc + 120.0
+            clicou_retry = False
+            viu_aguarde = False
             while time.time() < deadline:
                 _chk_cancel()
-                time.sleep(0.7)
+                time.sleep(0.6)
+                if _tem_aguarde_ativo():
+                    viu_aguarde = True
                 achou = _despachar_mensagens_abertas(max_wait_s=0.1)
                 if achou:
                     mensagens_confirmadas.extend(achou)
-                    extras = _despachar_mensagens_abertas(max_wait_s=3.2)
-                    if extras:
-                        mensagens_confirmadas.extend(extras)
+                    t_extra_fim = time.time() + 6.0
+                    t_extra_max = time.time() + 30.0
+                    while time.time() < t_extra_max:
+                        _chk_cancel()
+                        extras = _despachar_mensagens_abertas(max_wait_s=0.4)
+                        if extras:
+                            mensagens_confirmadas.extend(extras)
+                            t_extra_fim = time.time() + 3.0
+                        elif _tem_aguarde_ativo():
+                            t_extra_fim = time.time() + 3.0
+                        elif time.time() >= t_extra_fim:
+                            break
                     break
+                if (not clicou_retry) and (not viu_aguarde) and (time.time() - t_inicio_proc >= 5.0):
+                    clicou_retry = True
+                    pop_rest2, _ = _find_popup_datalist(pid)
+                    if pop_rest2:
+                        user32.PostMessageW(pop_rest2, WM_KEYDOWN, 0x1B, 0)
+                        time.sleep(0.15)
+                    try:
+                        user32.SetForegroundWindow(main_hwnd)
+                    except Exception:
+                        pass
+                    _click(btn_processar)
 
             if not mensagens_confirmadas:
                 raise RuntimeError("Tempo esgotado aguardando confirmação final após clicar em Processar no GIS Eyes.")
@@ -2358,13 +2406,17 @@ def construir_trechos_inlog(
         pontos_por_trecho[pt["Trecho"]].append(pt)
 
     trechos: List[Dict[str, Any]] = []
+    seq_nova = 0
     for feat in features_ord:
         seq = int(feat["properties"]["SEQUENCIA"])
         pts = sorted(pontos_por_trecho.get(seq, []), key=lambda x: x["SequenciaPonto"])
         if not pts:
             continue
+        seq_nova += 1
+        for pt in pts:
+            pt["Trecho"] = seq_nova
         trechos.append({
-            "Sequencia": seq,
+            "Sequencia": seq_nova,
             "Tipo": tipo_por_trecho[seq],
             "Pontos": pts,
         })
@@ -2402,6 +2454,9 @@ class InlogEditorRotasClient:
     def _api_post(self, action: str, payload: Any, timeout: int = 60) -> Any:
         url = INLOG_EDITOR_BASE + action.lstrip("/")
         resp = self.session.post(url, json=payload, headers=self.api_headers, timeout=timeout)
+        if resp.status_code >= 400:
+            detalhe = (resp.text or "").strip().replace("\r", " ").replace("\n", " ")[:500]
+            self._log(f"⚠️ Resposta HTTP {resp.status_code} em {action}: {detalhe}")
         resp.raise_for_status()
         try:
             return resp.json()
