@@ -471,7 +471,7 @@ def atualizar_setor_clientetvt4(
 
                 def _find_imp_now(ch, _lp):
                     nonlocal b_ab, b_pr
-                    if user32.IsWindowVisible(ch) and user32.IsWindowEnabled(ch) and _get_cls(ch) == "TbsSkinButton":
+                    if user32.IsWindowVisible(ch) and _get_cls(ch) == "TbsSkinButton":
                         t = _get_text(ch)
                         if t == "Abrir":
                             b_ab = ch
