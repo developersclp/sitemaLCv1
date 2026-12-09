@@ -1919,12 +1919,56 @@ def atualizar_setor_clientetvt4(
                 time.sleep(0.8)
 
             # 3. Verificar se Importador GIS já está aberto; se não estiver, abrir Cadastros -> GIS -> Importador
+            def _despachar_mensagens_abertas(max_wait_s: float = 1.0) -> List[str]:
+                confirmadas_loc: List[str] = []
+                t_fim = time.time() + max_wait_s
+                while True:
+                    msgs_loc: List[Tuple[int, str, Optional[int]]] = []
+                    def _f_m(hwnd, _lp):
+                        p = _wt.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsMessageForm":
+                            ok_b = None
+                            def _f_b(ch, _lp2):
+                                nonlocal ok_b
+                                if _get_cls(ch) == "TbsSkinButton" and _get_text(ch).upper() in ("OK", "SIM"):
+                                    ok_b = ch
+                                return True
+                            user32.EnumChildWindows(hwnd, WNDENUMPROC(_f_b), 0)
+                            msgs_loc.append((hwnd, _get_text(hwnd), ok_b))
+                        return True
+                    user32.EnumWindows(WNDENUMPROC(_f_m), 0)
+                    if msgs_loc:
+                        for m_hwnd, m_title, ok_b in msgs_loc:
+                            confirmadas_loc.append(m_title or "Informação")
+                            _log(f"💬 Diálogo GIS Eyes: '{m_title}' -> clicando OK...")
+                            if ok_b:
+                                _click(ok_b)
+                            else:
+                                user32.PostMessageW(m_hwnd, WM_KEYDOWN, 0x0D, 0)
+                        time.sleep(0.8)
+                        t_fim = time.time() + 1.2
+                        continue
+                    if time.time() >= t_fim:
+                        break
+                    time.sleep(0.35)
+                return confirmadas_loc
+
+            if reutilizado:
+                _despachar_mensagens_abertas(max_wait_s=0.6)
+                try:
+                    user32.ShowWindow(main_hwnd, 9)
+                    user32.SetForegroundWindow(main_hwnd)
+                except Exception:
+                    pass
+                time.sleep(0.3)
+
             def _achar_botoes_importador() -> Tuple[Optional[int], Optional[int]]:
                 b_ab = None
                 b_pr = None
                 def _find_imp_now(ch, _lp):
                     nonlocal b_ab, b_pr
-                    if user32.IsWindowVisible(ch) and _get_cls(ch) == "TbsSkinButton":
+                    if user32.IsWindowVisible(ch) and user32.IsWindowEnabled(ch) and _get_cls(ch) == "TbsSkinButton":
                         t = _get_text(ch)
                         if t == "Abrir":
                             b_ab = ch
@@ -1948,46 +1992,57 @@ def atualizar_setor_clientetvt4(
                 if not menubar_hwnd:
                     raise RuntimeError("Barra de menu principal do GIS Eyes não localizada.")
 
-                _click(menubar_hwnd, 70, 10)
-                time.sleep(0.7)
-                pop1 = None
-                pop1_rc = None
-                def _find_pop1(hwnd, _lp):
-                    nonlocal pop1, pop1_rc
-                    p = _wt.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow":
-                        pop1 = hwnd
-                        pop1_rc = _get_rect(hwnd)
-                    return True
-                user32.EnumWindows(WNDENUMPROC(_find_pop1), 0)
-                if not pop1 or not pop1_rc:
-                    raise RuntimeError("Menu 'Cadastros' do GIS Eyes não abriu.")
-
-                _click(pop1, (pop1_rc[2] - pop1_rc[0]) // 2, int((pop1_rc[3] - pop1_rc[1]) * 5.5 / 8))
-                time.sleep(0.7)
-
-                pop2 = None
-                pop2_rc = None
-                def _find_pop2(hwnd, _lp):
-                    nonlocal pop2, pop2_rc
-                    p = _wt.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow" and hwnd != pop1:
-                        pop2 = hwnd
-                        pop2_rc = _get_rect(hwnd)
-                    return True
-                user32.EnumWindows(WNDENUMPROC(_find_pop2), 0)
-                if not pop2 or not pop2_rc:
-                    raise RuntimeError("Submenu 'GIS' do GIS Eyes não abriu.")
-
-                _click(pop2, (pop2_rc[2] - pop2_rc[0]) // 2, 14)
-
-                # Aguardar TfrmImportadorShape e botões Abrir/Processar
-                for _ in range(15):
+                for _tent_menu in range(2):
                     _chk_cancel()
-                    time.sleep(0.5)
-                    btn_abrir, btn_processar = _achar_botoes_importador()
+                    _despachar_mensagens_abertas(max_wait_s=0.4)
+                    try:
+                        user32.SetForegroundWindow(main_hwnd)
+                    except Exception:
+                        pass
+                    _click(menubar_hwnd, 70, 10)
+                    time.sleep(0.75)
+                    pop1 = None
+                    pop1_rc = None
+                    def _find_pop1(hwnd, _lp):
+                        nonlocal pop1, pop1_rc
+                        p = _wt.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow":
+                            pop1 = hwnd
+                            pop1_rc = _get_rect(hwnd)
+                        return True
+                    user32.EnumWindows(WNDENUMPROC(_find_pop1), 0)
+                    if not pop1 or not pop1_rc:
+                        time.sleep(0.5)
+                        continue
+
+                    _click(pop1, (pop1_rc[2] - pop1_rc[0]) // 2, int((pop1_rc[3] - pop1_rc[1]) * 5.5 / 8))
+                    time.sleep(0.75)
+
+                    pop2 = None
+                    pop2_rc = None
+                    def _find_pop2(hwnd, _lp):
+                        nonlocal pop2, pop2_rc
+                        p = _wt.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+                        if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsSkinPopupWindow" and hwnd != pop1:
+                            pop2 = hwnd
+                            pop2_rc = _get_rect(hwnd)
+                        return True
+                    user32.EnumWindows(WNDENUMPROC(_find_pop2), 0)
+                    if not pop2 or not pop2_rc:
+                        time.sleep(0.5)
+                        continue
+
+                    _click(pop2, (pop2_rc[2] - pop2_rc[0]) // 2, 14)
+
+                    # Aguardar TfrmImportadorShape e botões Abrir/Processar
+                    for _ in range(18):
+                        _chk_cancel()
+                        time.sleep(0.5)
+                        btn_abrir, btn_processar = _achar_botoes_importador()
+                        if btn_abrir and btn_processar:
+                            break
                     if btn_abrir and btn_processar:
                         break
                 if not btn_abrir or not btn_processar:
@@ -2081,42 +2136,14 @@ def atualizar_setor_clientetvt4(
             deadline = time.time() + 60.0
             while time.time() < deadline:
                 _chk_cancel()
-                time.sleep(0.8)
-                msgs_now: List[Tuple[int, str, Optional[int]]] = []
-                def _find_msgs(hwnd, _lp):
-                    p = _wt.DWORD()
-                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
-                    if p.value == pid and user32.IsWindowVisible(hwnd) and _get_cls(hwnd) == "TbsMessageForm":
-                        ok_btn = None
-                        def _mb(ch, _lp2):
-                            nonlocal ok_btn
-                            if _get_cls(ch) == "TbsSkinButton" and _get_text(ch).upper() in ("OK", "SIM"):
-                                ok_btn = ch
-                            return True
-                        user32.EnumChildWindows(hwnd, WNDENUMPROC(_mb), 0)
-                        msgs_now.append((hwnd, _get_text(hwnd), ok_btn))
-                    return True
-                user32.EnumWindows(WNDENUMPROC(_find_msgs), 0)
-                if msgs_now:
-                    for m_hwnd, m_title, ok_btn in msgs_now:
-                        mensagens_confirmadas.append(m_title or "Informação")
-                        _log(f"💬 Diálogo GIS Eyes: '{m_title}' -> clicando OK...")
-                        if ok_btn:
-                            _click(ok_btn)
-                        else:
-                            user32.PostMessageW(m_hwnd, WM_KEYDOWN, 0x0D, 0)
-                    time.sleep(1.5)
-                    # Verifica se ainda há algum outro diálogo pertencente a este processo
-                    extra_open: List[int] = []
-                    def _chk_extra(hw, _lp):
-                        p2 = _wt.DWORD()
-                        user32.GetWindowThreadProcessId(hw, ctypes.byref(p2))
-                        if p2.value == pid and user32.IsWindowVisible(hw) and _get_cls(hw) == "TbsMessageForm":
-                            extra_open.append(hw)
-                        return True
-                    user32.EnumWindows(WNDENUMPROC(_chk_extra), 0)
-                    if not extra_open:
-                        break
+                time.sleep(0.7)
+                achou = _despachar_mensagens_abertas(max_wait_s=0.1)
+                if achou:
+                    mensagens_confirmadas.extend(achou)
+                    extras = _despachar_mensagens_abertas(max_wait_s=3.2)
+                    if extras:
+                        mensagens_confirmadas.extend(extras)
+                    break
 
             if not mensagens_confirmadas:
                 raise RuntimeError("Tempo esgotado aguardando confirmação final após clicar em Processar no GIS Eyes.")
