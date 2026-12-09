@@ -476,14 +476,14 @@ def _inserir_cadeias_na_sequencia(
                 else:
                     prv = seq[pos - 1]
                     nxt = seq[pos]
-                    d_orig = _haversine_m(prv["coords"][-1][1], prv["coords"][-1][0], nxt["coords"][0][1], nxt["coords"][0][0])
+                    d_orig = 0.0 if (prv["v"] is not None and prv["v"] == nxt["u"]) else _haversine_m(prv["coords"][-1][1], prv["coords"][-1][0], nxt["coords"][0][1], nxt["coords"][0][0])
                     d_n1 = 0.0 if (prv["v"] is not None and prv["v"] == c_u) else _haversine_m(prv["coords"][-1][1], prv["coords"][-1][0], c_ini[1], c_ini[0])
                     d_n2 = 0.0 if (c_v is not None and c_v == nxt["u"]) else _haversine_m(c_fim[1], c_fim[0], nxt["coords"][0][1], nxt["coords"][0][0])
-                    d_norm = d_n1 + d_n2 - 0.5 * d_orig
+                    d_norm = d_n1 + d_n2 - d_orig
 
                     d_r1 = 0.0 if (prv["v"] is not None and prv["v"] == c_v) else _haversine_m(prv["coords"][-1][1], prv["coords"][-1][0], c_fim[1], c_fim[0])
                     d_r2 = 0.0 if (c_u is not None and c_u == nxt["u"]) else _haversine_m(c_ini[1], c_ini[0], nxt["coords"][0][1], nxt["coords"][0][0])
-                    d_rev = d_r1 + d_r2 - 0.5 * d_orig
+                    d_rev = d_r1 + d_r2 - d_orig
 
                 if d_norm < melhor_score:
                     melhor_score = d_norm
@@ -545,7 +545,22 @@ def converter_gpkg_para_shapefile_zip(
 
         # Extrair lista de arestas normalizadas em WGS84
         seq_col = "seq_id" if "seq_id" in gdf_wgs.columns else ("order" if "order" in gdf_wgs.columns else ("SEQUENCIA" if "SEQUENCIA" in gdf_wgs.columns else None))
-        arestas_com_seq: List[Tuple[float, float, Dict[str, Any]]] = []
+        tem_par_seq_order = False
+        if seq_col == "seq_id" and "order" in gdf_wgs.columns:
+            pares_validos = 0
+            for _, r_chk in gdf_wgs.iterrows():
+                s_c, o_c = r_chk.get("seq_id"), r_chk.get("order")
+                if s_c is not None and o_c is not None and not pd.isna(s_c) and not pd.isna(o_c):
+                    try:
+                        if abs((float(s_c) - float(o_c)) - 1.0) <= 0.05:
+                            pares_validos += 1
+                    except (TypeError, ValueError):
+                        pass
+            tem_par_seq_order = pares_validos >= 5
+
+        runs_com_seq: List[List[Tuple[float, float, Dict[str, Any]]]] = []
+        run_atual: List[Tuple[float, float, Dict[str, Any]]] = []
+        prev_seq_run = -1e18
         arestas_sem_seq: List[Dict[str, Any]] = []
 
         for row_idx, (_, row) in enumerate(gdf_wgs.iterrows()):
@@ -573,13 +588,22 @@ def converter_gpkg_para_shapefile_zip(
                     seq_val = float(row_dict[seq_col])
                 except (TypeError, ValueError):
                     seq_val = None
-            ord_val = row_idx
+            ord_raw = None
+            ord_val = float(row_idx)
             if "order" in row_dict and row_dict.get("order") is not None and not pd.isna(row_dict.get("order")):
                 try:
-                    ord_val = float(row_dict["order"])
+                    ord_raw = float(row_dict["order"])
+                    ord_val = ord_raw
                 except (TypeError, ValueError):
                     pass
 
+            # Descarta seq_id auto-numerado pelo QGIS em feições coladas (onde order ficou congelado/desalinhado)
+            seq_genuino = seq_val is not None
+            if seq_genuino and tem_par_seq_order:
+                if ord_raw is None or abs((seq_val - ord_raw) - 1.0) > 0.05:
+                    seq_genuino = False
+
+            arestas_linha: List[Dict[str, Any]] = []
             for p_idx, parte in enumerate(partes):
                 coords = [(float(c[0]), float(c[1])) for c in parte.coords]
                 if len(coords) < 2:
@@ -597,7 +621,7 @@ def converter_gpkg_para_shapefile_zip(
                         for k in range(len(coords) - 1)
                     )
 
-                aresta = {
+                arestas_linha.append({
                     "u": u_val,
                     "v": v_val,
                     "length_m": len_m,
@@ -607,19 +631,54 @@ def converter_gpkg_para_shapefile_zip(
                     "tipo": tipo,
                     "is_collection": eh_col,
                     "classification": classif,
-                }
-                if seq_val is not None:
-                    arestas_com_seq.append((seq_val, ord_val + p_idx * 0.001, aresta))
-                else:
-                    arestas_sem_seq.append(aresta)
+                })
 
-        if not arestas_com_seq and not arestas_sem_seq:
+            if not arestas_linha:
+                continue
+
+            if seq_genuino and seq_val is not None:
+                # Quando duas camadas/setores são mesclados no QGIS, seq_id reinicia (ex.: 877 -> 1);
+                # separar em blocos monotônicos evita intercalar os dois setores rua a rua.
+                if seq_val <= prev_seq_run and run_atual:
+                    runs_com_seq.append(run_atual)
+                    run_atual = []
+                for p_idx, aresta in enumerate(arestas_linha):
+                    run_atual.append((seq_val, ord_val + p_idx * 0.001, aresta))
+                prev_seq_run = seq_val
+            else:
+                arestas_sem_seq.extend(arestas_linha)
+
+        if run_atual:
+            runs_com_seq.append(run_atual)
+
+        if not runs_com_seq and not arestas_sem_seq:
             raise ValueError("Nenhuma geometria LineString válida encontrada no arquivo .gpkg.")
 
-        arestas_com_seq.sort(key=lambda x: (x[0], x[1]))
-        seq_base = [x[2] for x in arestas_com_seq]
+        seq_base: List[Dict[str, Any]] = []
+        if runs_com_seq:
+            idx_principal = max(range(len(runs_com_seq)), key=lambda i: len(runs_com_seq[i]))
+            bloco_principal = sorted(runs_com_seq[idx_principal], key=lambda x: (x[0], x[1]))
+            for _, _, ar in bloco_principal:
+                if seq_base:
+                    ant = seq_base[-1]
+                    if (
+                        ant["u"] is not None
+                        and ant["u"] == ar["u"]
+                        and ant["v"] == ar["v"]
+                        and _haversine_m(ant["coords"][0][1], ant["coords"][0][0], ar["coords"][0][1], ar["coords"][0][0]) <= 1.0
+                    ):
+                        continue
+                seq_base.append(ar)
 
-        # Etapa A: filtrar duplicatas de mão dupla entre linhas sem seq_id e inserir apenas trechos novos
+            extras_runs: List[Dict[str, Any]] = []
+            for i_r, rn in enumerate(runs_com_seq):
+                if i_r != idx_principal:
+                    rn_ord = sorted(rn, key=lambda x: (x[0], x[1]))
+                    extras_runs.extend(x[2] for x in rn_ord)
+            if extras_runs:
+                arestas_sem_seq = extras_runs + arestas_sem_seq
+
+        # Etapa A: filtrar duplicatas (inclusive pares u->v / v->u de mão dupla colados da malha) e inserir apenas trechos novos
         descartadas_duplicatas = 0
         novas_inseridas = 0
         if seq_base and arestas_sem_seq:
@@ -629,18 +688,31 @@ def converter_gpkg_para_shapefile_zip(
             }
             genuinas_novas = []
             for e in arestas_sem_seq:
+                if not e["is_collection"]:
+                    descartadas_duplicatas += 1
+                    continue
                 uk = _edge_undir_key(e["u"], e["v"], e["coords"][0], e["coords"][-1])
                 if uk in undir_base:
                     descartadas_duplicatas += 1
                 else:
+                    undir_base.add(uk)
                     genuinas_novas.append(e)
             if genuinas_novas:
                 novas_inseridas = len(genuinas_novas)
                 cadeias = _encadear_novas_arestas(genuinas_novas)
                 seq_base = _inserir_cadeias_na_sequencia(seq_base, cadeias)
         elif not seq_base and arestas_sem_seq:
-            novas_inseridas = len(arestas_sem_seq)
-            cadeias = _encadear_novas_arestas(arestas_sem_seq)
+            undir_novas = set()
+            genuinas_novas = []
+            for e in arestas_sem_seq:
+                uk = _edge_undir_key(e["u"], e["v"], e["coords"][0], e["coords"][-1])
+                if uk in undir_novas:
+                    descartadas_duplicatas += 1
+                else:
+                    undir_novas.add(uk)
+                    genuinas_novas.append(e)
+            novas_inseridas = len(genuinas_novas)
+            cadeias = _encadear_novas_arestas(genuinas_novas)
             seq_base = _inserir_cadeias_na_sequencia([], cadeias)
 
         # Etapa B: corrigir orientação e preencher lacunas com DESLOCAMENTO sobre a malha viária
@@ -2577,6 +2649,17 @@ class InlogEditorRotasClient:
                 if alvo_cod_norm in _norm_txt(s.get("Descricao")) or alvo_cod_norm in _norm_txt(s.get("Apelido")):
                     setor_match = s
                     break
+        # 5. Fallback por número único do setor quando o prefixo foi alterado (ex.: SCPD 14 -> SCDD 14)
+        if not setor_match and cod_canon:
+            cands_num = []
+            for s in setores:
+                sc_d = malha_rotas.extrair_codigo_setor(s.get("Descricao"))
+                sc_a = malha_rotas.extrair_codigo_setor(s.get("Apelido"))
+                num_s = sc_d[1] if sc_d else (sc_a[1] if sc_a else None)
+                if num_s == cod_canon[1]:
+                    cands_num.append(s)
+            if len(cands_num) == 1:
+                setor_match = cands_num[0]
 
         if not setor_match:
             raise RuntimeError(
@@ -3135,11 +3218,13 @@ class InlogEditorRotasClient:
         # Atualiza descrição, atributos e áreas do setor principal via PUT /Setor/Alterar
         nova_desc = str(resumo_setor.get("setor") or "").strip()[:_SECTOR_NAME_MAX_LEN]
         nova_freq = str(resumo_setor.get("frequencia") or "").strip()
+        novo_apelido = str(resumo_setor.get("apelido") or setor_codigo or "").strip()[:10]
         novo_macro_norm = _norm_txt(resumo_setor.get("macro"))
         desc_antes = str(principal.get("descricao") or "").strip()
 
         precisa_alterar = bool(
             (nova_desc and nova_desc != desc_antes)
+            or (novo_apelido and str(principal.get("apelido") or "").strip() != novo_apelido)
             or (identif and str(principal.get("identificador") or "").strip() != identif)
             or (nova_freq and str(principal.get("frequencia") or "").strip() != nova_freq)
             or (poligonos_int1e6 and len(poligonos_int1e6) > 0)
@@ -3150,14 +3235,12 @@ class InlogEditorRotasClient:
             payload = dict(principal)
             if nova_desc:
                 payload["descricao"] = nova_desc
+            if novo_apelido:
+                payload["apelido"] = novo_apelido
             if identif:
                 payload["identificador"] = identif[:20]
             if nova_freq:
                 payload["frequencia"] = nova_freq
-            if not str(payload.get("apelido") or "").strip():
-                ap_base = str(resumo_setor.get("apelido") or setor_codigo or "").strip()
-                if ap_base:
-                    payload["apelido"] = ap_base[:10]
 
             if novo_macro_norm and _norm_txt(payload.get("macroSetor")) != novo_macro_norm:
                 try:
@@ -3371,16 +3454,18 @@ def iniciar_job_publicacao_inlog(
                 client = InlogEditorRotasClient(log_cb=lambda m: _log_job(job_id, m))
                 client.login(usuario_inlog or INLOG_DEFAULT_USER, senha_inlog or INLOG_DEFAULT_PASS)
                 _atualizar_job(job_id, progresso=33)
-                try:
-                    _log_job(job_id, f"🔄 Sincronizando setor '{setor_codigo}' na Inlog (SetoresBack) antes do GIS Eyes...")
-                    res_sync_setor = client.sincronizar_e_deduplicar_setor_inlog(
-                        contrato_id=contrato_id,
-                        setor_codigo=setor_codigo,
-                        resumo_setor=resumo_setor,
-                        poligonos_int1e6=conv_setor.get("poligonos_int1e6"),
-                    )
-                except Exception as exc_sync:
-                    _log_job(job_id, f"⚠️ Aviso ao sincronizar setor no SetoresBack antes do GIS Eyes: {exc_sync}")
+                if atualizar_setor_gis:
+                    tem_giseyes_local = (os.name == "nt" and sys.platform == "win32" and bool(localizar_clientetvt4_exe()))
+                    try:
+                        _log_job(job_id, f"🔄 Sincronizando setor '{setor_codigo}' na Inlog (SetoresBack) antes do GIS Eyes...")
+                        res_sync_setor = client.sincronizar_e_deduplicar_setor_inlog(
+                            contrato_id=contrato_id,
+                            setor_codigo=setor_codigo,
+                            resumo_setor=resumo_setor,
+                            poligonos_int1e6=None if tem_giseyes_local else conv_setor.get("poligonos_int1e6"),
+                        )
+                    except Exception as exc_sync:
+                        _log_job(job_id, f"⚠️ Aviso ao sincronizar setor no SetoresBack antes do GIS Eyes: {exc_sync}")
                 _atualizar_job(job_id, progresso=38)
 
             if atualizar_setor_gis and not eh_jaboatao_rascol:

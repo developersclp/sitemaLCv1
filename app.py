@@ -5672,12 +5672,13 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                     sync_logs = []
                     sync_erro = None
                     if bool(dados.get("sincronizar_inlog", False)):
+                        enviar_polys = bool(dados.get("enviar_poligonos_setoresback", True))
                         try:
                             sync_res = inlog_editor_rotas.sincronizar_setor_inlog_remoto(
                                 contrato_id=contrato_id,
                                 setor_codigo=setor_codigo,
                                 resumo_setor=conv_s["resumo"],
-                                poligonos_int1e6=conv_s.get("poligonos_int1e6"),
+                                poligonos_int1e6=conv_s.get("poligonos_int1e6") if enviar_polys else None,
                                 log_cb=sync_logs.append,
                             )
                         except Exception as e_sync:

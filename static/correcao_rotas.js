@@ -2887,6 +2887,33 @@
                 .catch(function () { return []; });
         }
 
+        function extrairCodigoSetorDoNomeArquivo(nomeArq) {
+            if (!nomeArq) return '';
+            var base = String(nomeArq)
+                .replace(/\.gpkg$/i, '')
+                .replace(/^(Rota_Final_|Setor\s*-\s*)/i, '')
+                .replace(/\(\d+\)\s*$/g, '')
+                .replace(/\s+/g, ' ')
+                .trim();
+            var m = base.match(/\b(SC[A-Z]{1,8}\s*\d{1,4}(?:\s+(?:SEG|TER|QUA|QUI|SEX|SAB|DOM|E|\d)[A-Z0-9\s]*)?)$/i);
+            if (m) {
+                return m[1].replace(/\s+/g, ' ').trim();
+            }
+            if (/^SC[A-Z]{1,8}\s*\d{1,4}/i.test(base)) {
+                return base;
+            }
+            return '';
+        }
+
+        function garantirSetorEmOpcoes(opts, codSetor, agendaPadrao) {
+            if (!codSetor || !Array.isArray(opts)) return;
+            var cu = String(codSetor).trim().toUpperCase();
+            var jaTem = opts.some(function (o) { return o && String(o.codigo || '').trim().toUpperCase() === cu; });
+            if (!jaTem) {
+                opts.push({ codigo: String(codSetor).trim(), agenda: agendaPadrao || 'Novo / Arquivo .gpkg' });
+            }
+        }
+
         function detectarSetorEmOpcoes(nomeArq, opts) {
             if (!nomeArq || !opts || !opts.length) return '';
             var normNome = String(nomeArq).toUpperCase().replace(/\.GPKG$/i, '').replace(/\(\d+\)/g, ' ').replace(/\s+/g, ' ').trim();
@@ -2921,16 +2948,29 @@
 
         function popularSelectSetores(opts, valorSelecionado) {
             if (!setorSelect) return;
-            if (!opts || !opts.length) {
+            var listaUso = Array.isArray(opts) ? opts.slice() : [];
+            if (valorSelecionado) {
+                garantirSetorEmOpcoes(listaUso, valorSelecionado, 'Novo / Arquivo .gpkg');
+            }
+            if (!listaUso.length) {
                 setorSelect.innerHTML = '<option value="">Nenhum setor encontrado</option>';
                 return;
             }
-            setorSelect.innerHTML = opts.map(function (it) {
+            setorSelect.innerHTML = listaUso.map(function (it) {
                 var extra = it.agenda ? ' · ' + it.agenda : '';
                 return '<option value="' + esc(it.codigo) + '">' + esc(it.codigo + extra) + '</option>';
             }).join('');
-            var existe = opts.some(function (it) { return it.codigo === valorSelecionado; });
-            setorSelect.value = existe ? valorSelecionado : opts[0].codigo;
+            var matchOpt = null;
+            if (valorSelecionado) {
+                var vu = String(valorSelecionado).trim().toUpperCase();
+                for (var i = 0; i < listaUso.length; i++) {
+                    if (String(listaUso[i].codigo || '').trim().toUpperCase() === vu) {
+                        matchOpt = listaUso[i].codigo;
+                        break;
+                    }
+                }
+            }
+            setorSelect.value = matchOpt || listaUso[0].codigo;
         }
 
         function atualizarMetadadosSetorInlog(cid, codSetor, targetItem) {
@@ -3117,6 +3157,13 @@
                 var detectados = 0;
                 files.forEach(function (f) {
                     var setorDet = detectarSetorEmOpcoes(f.name, opts);
+                    if (!setorDet) {
+                        var codNovo = extrairCodigoSetorDoNomeArquivo(f.name);
+                        if (codNovo) {
+                            garantirSetorEmOpcoes(opts, codNovo, 'Novo / Arquivo .gpkg');
+                            setorDet = codNovo;
+                        }
+                    }
                     if (setorDet) detectados++;
                     var setorUso = setorDet || (gpkgItems.length === 0 && setorSelect && setorSelect.value ? setorSelect.value : (opts[0] ? opts[0].codigo : ''));
                     var novoItem = {
@@ -3156,10 +3203,27 @@
                 var pref = '';
                 if (activeIdx >= 0 && gpkgItems[activeIdx]) {
                     var curIt = gpkgItems[activeIdx];
-                    curIt.contrato_id = novaCid;
+                    var cidAntiga = curIt.contrato_id;
+                    var propagarTodos = gpkgItems.length > 1 && gpkgItems.every(function (x) { return x.contrato_id === cidAntiga && !x.status; });
                     obterSetoresCidadeCached(novaCid).then(function (opts) {
-                        var det = detectarSetorEmOpcoes(curIt.file.name, opts);
-                        carregarSetoresDaCidade(novaCid, det || '');
+                        var alvos = propagarTodos ? gpkgItems : [curIt];
+                        alvos.forEach(function (it) {
+                            it.contrato_id = novaCid;
+                            var d = detectarSetorEmOpcoes(it.file.name, opts);
+                            if (!d) {
+                                var cn = extrairCodigoSetorDoNomeArquivo(it.file.name);
+                                if (cn) {
+                                    garantirSetorEmOpcoes(opts, cn, 'Novo / Arquivo .gpkg');
+                                    d = cn;
+                                }
+                            }
+                            it.setor_codigo = d || (opts[0] ? opts[0].codigo : '');
+                            if (it !== curIt && it.setor_codigo) {
+                                atualizarMetadadosSetorInlog(novaCid, it.setor_codigo, it);
+                            }
+                        });
+                        carregarSetoresDaCidade(novaCid, curIt.setor_codigo || '');
+                        renderizarFilaGpkg();
                     });
                 } else {
                     carregarSetoresDaCidade(novaCid, pref);
@@ -3321,6 +3385,17 @@
                 var activeJobId = null;
                 var activeResolve = null;
                 var agenteDetectadoNaFila = false;
+                var sessaoGisEncerradaNaFila = false;
+
+                function lerJsonSeguro(r, contexto) {
+                    return r.text().then(function (txt) {
+                        try {
+                            return JSON.parse(txt);
+                        } catch (_err) {
+                            throw new Error((contexto || 'Resposta inválida do servidor') + ' (HTTP ' + r.status + ')');
+                        }
+                    });
+                }
 
                 function setEmergenciaVisivel(visivel) {
                     [btnEmerg, btnEmergProg].forEach(function (b) {
@@ -3357,7 +3432,8 @@
                             body: JSON.stringify({ job_id: activeJobId || '' })
                         }).catch(function () {})
                     ];
-                    if (agenteDetectadoNaFila) {
+                    if (agenteDetectadoNaFila && !sessaoGisEncerradaNaFila) {
+                        sessaoGisEncerradaNaFila = true;
                         reqs.push(
                             fetch('http://127.0.0.1:18765/encerrar-sessao', {
                                 method: 'POST',
@@ -3452,9 +3528,10 @@
                                         setor_codigo: params.setor_codigo,
                                         setor_descricao_inlog: params.setor_descricao_inlog,
                                         macro_setor: params.macro_setor,
-                                        sincronizar_inlog: true
+                                        sincronizar_inlog: true,
+                                        enviar_poligonos_setoresback: false
                                     })
-                                }).then(function (r) { return r.json(); }).then(function (convSetor) {
+                                }).then(function (r) { return lerJsonSeguro(r, 'Falha ao gerar Shapefile do Setor'); }).then(function (convSetor) {
                                     if (cancelarFilaSolicitado) throw new Error('CANCELADO_USUARIO');
                                     if (!convSetor || !convSetor.sucesso || !convSetor.zip_base64) {
                                         throw new Error((convSetor && convSetor.erro) || 'Falha ao gerar Shapefile do Setor.');
@@ -3605,7 +3682,8 @@
 
                     // Garante encerramento de qualquer sessão GIS Eyes pendente no servidor/agente ao fim da fila
                     fetch('/api/correcao-rotas/giseyes-encerrar', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {});
-                    if (agenteDetectadoNaFila) {
+                    if (agenteDetectadoNaFila && !sessaoGisEncerradaNaFila) {
+                        sessaoGisEncerradaNaFila = true;
                         fetch('http://127.0.0.1:18765/encerrar-sessao', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(function () {});
                     }
 
