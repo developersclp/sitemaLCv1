@@ -311,10 +311,11 @@ def _no_mais_proximo_grafo(grafo: Optional[Dict[str, Any]], coord: Tuple[float, 
     node_coords = grafo["node_coords"]
     grid = grafo["grid"]
     cx, cy = int(coord[0] * 1000), int(coord[1] * 1000)
+    step_cells = max(1, int(math.ceil(max_dist_m / 90.0)))
     best_n = None
     best_d = max_dist_m
-    for dx in (-1, 0, 1):
-        for dy in (-1, 0, 1):
+    for dx in range(-step_cells, step_cells + 1):
+        for dy in range(-step_cells, step_cells + 1):
             for nid in grid.get((cx + dx, cy + dy), ()):
                 nc = node_coords[nid]
                 d = _haversine_m(coord[1], coord[0], nc[1], nc[0])
@@ -324,12 +325,31 @@ def _no_mais_proximo_grafo(grafo: Optional[Dict[str, Any]], coord: Tuple[float, 
     return best_n
 
 
+def _no_mais_proximo_grafo_progressivo(
+    grafo: Optional[Dict[str, Any]],
+    coord: Tuple[float, float],
+    raios_m: Tuple[float, ...] = (60.0, 300.0, 800.0),
+) -> Optional[int]:
+    if not grafo:
+        return None
+    for raio in raios_m:
+        nid = _no_mais_proximo_grafo(grafo, coord, max_dist_m=raio)
+        if nid is not None:
+            return nid
+    return None
+
+
 def _dijkstra_malha(
     grafo: Optional[Dict[str, Any]],
     u_start: Optional[int],
     v_target: Optional[int],
-    max_cost: float = 3500.0,
+    max_cost: Optional[float] = None,
 ) -> Tuple[Optional[float], Optional[List[Dict[str, Any]]]]:
+    """
+    Roteiriza lacunas na malha viária usando A* (heurística haversine admissível)
+    com reconstrução por ponteiro `parent` e teto dinâmico de custo (até 80 km),
+    evitando cortes em linha reta entre trechos ou distritos distantes.
+    """
     if not grafo or u_start is None or v_target is None:
         return None, None
     if u_start == v_target:
@@ -338,21 +358,39 @@ def _dijkstra_malha(
     if u_start not in adj:
         return None, None
 
-    pq: List[Tuple[float, int, List[Dict[str, Any]]]] = [(0.0, u_start, [])]
+    node_coords = grafo["node_coords"]
+    c_start = node_coords.get(u_start)
+    c_tgt = node_coords.get(v_target)
+
+    if max_cost is None:
+        if c_start is not None and c_tgt is not None:
+            dist_reta = _haversine_m(c_start[1], c_start[0], c_tgt[1], c_tgt[0])
+            max_cost = min(80000.0, max(15000.0, dist_reta * 3.5 + 3000.0))
+        else:
+            max_cost = 25000.0
+
+    def _h(nid: int) -> float:
+        if c_tgt is None:
+            return 0.0
+        nc = node_coords.get(nid)
+        if nc is None:
+            return 0.0
+        return _haversine_m(nc[1], nc[0], c_tgt[1], c_tgt[0]) * 0.98
+
+    pq: List[Tuple[float, float, int]] = [(_h(u_start), 0.0, u_start)]
     best: Dict[int, float] = {u_start: 0.0}
+    parent: Dict[int, Tuple[int, float, List[Tuple[float, float]], str, str]] = {}
+
     while pq:
-        cost, cur, path = heapq.heappop(pq)
+        _f, cost, cur = heapq.heappop(pq)
         if cur == v_target:
-            return cost, path
-        if cost > best.get(cur, 1e18) or cost > max_cost:
-            continue
-        for nxt, w_cost, real_len_m, coords, name, hwy in adj.get(cur, ()):
-            nc = cost + w_cost
-            if nc < best.get(nxt, 1e18) and nc <= max_cost:
-                best[nxt] = nc
-                step = {
-                    "u": cur,
-                    "v": nxt,
+            steps: List[Dict[str, Any]] = []
+            node = v_target
+            while node != u_start:
+                prev_n, real_len_m, coords, name, hwy = parent[node]
+                steps.append({
+                    "u": prev_n,
+                    "v": node,
                     "length_m": real_len_m,
                     "coords": coords,
                     "name": name,
@@ -360,8 +398,18 @@ def _dijkstra_malha(
                     "tipo": "DESLOCAMENTO",
                     "is_collection": False,
                     "classification": "travel",
-                }
-                heapq.heappush(pq, (nc, nxt, path + [step]))
+                })
+                node = prev_n
+            steps.reverse()
+            return cost, steps
+        if cost > best.get(cur, 1e18) or cost > max_cost:
+            continue
+        for nxt, w_cost, real_len_m, coords, name, hwy in adj.get(cur, ()):
+            nc = cost + w_cost
+            if nc < best.get(nxt, 1e18) and nc <= max_cost:
+                best[nxt] = nc
+                parent[nxt] = (cur, real_len_m, coords, name, hwy)
+                heapq.heappush(pq, (nc + _h(nxt), nc, nxt))
     return None, None
 
 
@@ -720,6 +768,7 @@ def converter_gpkg_para_shapefile_zip(
         rota_continua: List[Dict[str, Any]] = []
         lacunas_detectadas = 0
         lacunas_preenchidas = 0
+        lacunas_nao_preenchidas_detalhes: List[Dict[str, Any]] = []
         arestas_desloc_inseridas = 0
         arestas_reorientadas = 0
 
@@ -768,9 +817,9 @@ def converter_gpkg_para_shapefile_zip(
 
             # Há uma lacuna topológica entre prev e curr: tentar preencher pela malha viária
             lacunas_detectadas += 1
-            u_src = prev["v"] if (grafo and prev["v"] in grafo["adj"]) else _no_mais_proximo_grafo(grafo, p_end_c)
-            u_dst_norm = curr["u"] if (grafo and curr["u"] in grafo["adj"]) else _no_mais_proximo_grafo(grafo, c_ini_c)
-            u_dst_rev = curr["v"] if (grafo and curr["v"] in grafo["adj"]) else _no_mais_proximo_grafo(grafo, c_end_c)
+            u_src = prev["v"] if (grafo and prev["v"] in grafo["adj"]) else _no_mais_proximo_grafo_progressivo(grafo, p_end_c)
+            u_dst_norm = curr["u"] if (grafo and curr["u"] in grafo["adj"]) else _no_mais_proximo_grafo_progressivo(grafo, c_ini_c)
+            u_dst_rev = curr["v"] if (grafo and curr["v"] in grafo["adj"]) else _no_mais_proximo_grafo_progressivo(grafo, c_end_c)
 
             cost_n, path_n = _dijkstra_malha(grafo, u_src, u_dst_norm)
             cost_r, path_r = _dijkstra_malha(grafo, u_src, u_dst_rev)
@@ -786,6 +835,13 @@ def converter_gpkg_para_shapefile_zip(
                 for step in melhor_path:
                     rota_continua.append(step)
                     arestas_desloc_inseridas += 1
+            elif melhor_path is None:
+                c_alvo = c_end_c if usar_rev else c_ini_c
+                d_salto = _haversine_m(p_end_c[1], p_end_c[0], c_alvo[1], c_alvo[0])
+                lacunas_nao_preenchidas_detalhes.append({
+                    "indice_aresta": idx,
+                    "distancia_reta_m": round(d_salto, 1),
+                })
             if usar_rev:
                 rota_continua.append(_reverter_aresta(curr))
                 arestas_reorientadas += 1
@@ -964,6 +1020,8 @@ def converter_gpkg_para_shapefile_zip(
             "arestas_reorientadas": arestas_reorientadas,
             "lacunas_detectadas": lacunas_detectadas,
             "lacunas_preenchidas_malha": lacunas_preenchidas,
+            "lacunas_nao_preenchidas": len(lacunas_nao_preenchidas_detalhes),
+            "lacunas_nao_preenchidas_detalhes": lacunas_nao_preenchidas_detalhes[:10],
             "arestas_deslocamento_inseridas": arestas_desloc_inseridas,
             "trechos_shapefile": len(shp_rows),
             "km_coleta": round(km_coleta, 3),
@@ -3416,6 +3474,15 @@ def iniciar_job_publicacao_inlog(
                 f"(Coleta {resumo_conv['km_coleta']} km + Desloc. {resumo_conv['km_deslocamento']} km; "
                 f"{resumo_conv['lacunas_preenchidas_malha']}/{resumo_conv['lacunas_detectadas']} lacunas roteirizadas).",
             )
+            if resumo_conv.get("lacunas_nao_preenchidas", 0) > 0:
+                dets = resumo_conv.get("lacunas_nao_preenchidas_detalhes") or []
+                maior_m = max((float(d.get("distancia_reta_m") or 0.0) for d in dets), default=0.0)
+                _log_job(
+                    job_id,
+                    f"⚠️ Atenção: {resumo_conv['lacunas_nao_preenchidas']} lacuna(s) não puderam ser conectadas "
+                    f"pela malha viária (maior salto em linha reta: {maior_m:.0f} m). "
+                    f"Verifique se há trecho isolado fora da malha da cidade.",
+                )
 
             _log_job(job_id, f"🗺️ Gerando Shapefile do Setor com base na rota editada ({setor_codigo})...")
             conv_setor = gerar_shapefile_setor_zip(
