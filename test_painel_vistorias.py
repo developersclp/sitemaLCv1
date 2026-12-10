@@ -335,6 +335,70 @@ class TestPainelVistorias(unittest.TestCase):
         # Apenas Caruaru possui CSV importado no banco de teste em 2026-12-10
         self.assertEqual(chamadas, [("caruaru", "2026-12-10")])
 
+    def test_06_unidades_sem_duplicidade(self):
+        cat = painel_vistorias.obter_catalogo_e_resumo()
+        unidades = cat["unidades"]
+        self.assertEqual(len(unidades), 21)
+        nomes = [u["nome"] for u in unidades]
+        self.assertEqual(len(nomes), len(set(nomes)))
+        todas_filiais = [f for u in unidades for f in u["filiais"]]
+        self.assertEqual(len(todas_filiais), 23)
+        self.assertEqual(len(set(todas_filiais)), 23)
+        caruaru = next(u for u in unidades if u["escopo"] == "contrato:caruaru")
+        self.assertEqual(caruaru["filiais"], ["0101000004", "0101000037"])
+        self.assertGreater(caruaru["qtd_banco"], 0)
+
+    def test_07_frota_complementar_cacamba_sai_e_poliguindaste_retido(self):
+        def _pts(seq):
+            return [{"latitude": la, "longitude": lo, "dataHora": dt, "velocidade": v} for dt, la, lo, v in seq]
+
+        gps = {
+            # Caçamba: parte da garagem e roda vários km a partir das 06:20
+            "JBP-2J46": _pts([
+                ("2026-12-10T05:50:00", -8.2838, -35.9761, 0),
+                ("2026-12-10T06:10:00", -8.2838, -35.9761, 0),
+                ("2026-12-10T06:20:00", -8.2900, -35.9761, 30),
+                ("2026-12-10T06:40:00", -8.3100, -35.9761, 40),
+                ("2026-12-10T08:00:00", -8.2838, -35.9761, 0),
+            ]),
+            # Poliguindaste: GPS ativo mas parado no pátio
+            "RKV-4H82": _pts([
+                ("2026-12-10T05:00:00", -8.2838, -35.9761, 0),
+                ("2026-12-10T09:00:00", -8.28385, -35.97612, 0),
+                ("2026-12-10T12:00:00", -8.28382, -35.97611, 0),
+            ]),
+        }
+
+        class _FakeInlog:
+            def get_veiculos_tempo_real(self, **kw):
+                return []
+
+            def get_relatorio_diario(self, *a, **kw):
+                return []
+
+            def get_historico_gps_janela_operacional(self, placa, data_iso, cid, force):
+                return gps.get(placa, [])
+
+        class _Eng:
+            inlog = _FakeInlog()
+
+        evs, retidas = painel_vistorias._coletar_saidas_frota_complementar_dia(
+            engine=_Eng(),
+            cid_t="caruaru",
+            d_t="2026-12-10",
+            placas_ja_processadas=set(),
+            placas_vistoriadas_dia={"JBP-2J46", "RKV-4H82"},
+            veiculos_tipo_map={"JBP-2J46": "08 M³ - CACAMBA", "RKV-4H82": "POLIGUINDASTE"},
+            motoristas_map={},
+            ref_coords=(-8.2838, -35.9761),
+            garagens_cid=[{"lat": -8.2838, "lon": -35.9761, "raio_m": 250}],
+        )
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["placa"], "JBP-2J46")
+        self.assertEqual(evs[0]["tipo_veiculo"], "08 M³ - CACAMBA")
+        self.assertEqual(evs[0]["saida_dt"], "2026-12-10 06:20:00")
+        self.assertIn("RKV-4H82", retidas)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

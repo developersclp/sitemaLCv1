@@ -22,6 +22,7 @@ import hashlib
 import html as html_lib
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -105,20 +106,49 @@ FILIAIS_LEGADAS_CONTRATO: Dict[str, Tuple[str, str]] = {
 FILIAIS_MAP: Dict[str, Dict[str, Any]] = {f["codigo"]: f for f in FILIAIS_OFICIAIS}
 
 CONTRATOS_OPERACIONAIS: List[Dict[str, Any]] = [
-    {"contrato_id": "cabo", "nome": "Cabo de Stº Agostinho (PE)", "filiais": ["0101000035"]},
-    {"contrato_id": "caruaru", "nome": "Caruaru (PE) — Consolidado (04 + 37)", "filiais": ["0101000004", "0101000037"]},
-    {"contrato_id": "cuiaba", "nome": "Cuiabá (MT)", "filiais": ["0104000006"]},
-    {"contrato_id": "garanhuns", "nome": "Garanhuns (PE)", "filiais": ["0101000002"]},
-    {"contrato_id": "jaboatao", "nome": "Jaboatão dos Guararapes (PE)", "filiais": ["0101000033"]},
-    {"contrato_id": "jequie", "nome": "I9 Jequié (BA)", "filiais": ["0601000001"]},
-    {"contrato_id": "olinda", "nome": "Olinda (PE) — Consolidado (28 + 38)", "filiais": ["0101000028", "0101000038"]},
-    {"contrato_id": "paulista", "nome": "I9Paulista (PE)", "filiais": ["0201000002"]},
-    {"contrato_id": "vitoria", "nome": "Vitória de St° Antão (PE)", "filiais": ["0101000036"]},
-    {"contrato_id": "pesqueira", "nome": "Pesqueira (PE)", "filiais": ["0101000019"]},
-    {"contrato_id": "canela", "nome": "Canela (RS)", "filiais": ["0199000012"]},
-    {"contrato_id": "novo hamburgo", "nome": "Novo Hamburgo (RS)", "filiais": ["0102000012"]},
+    {"contrato_id": "cabo", "nome": "Cabo de Stº Agostinho (PE)", "filiais": ["0101000035"], "codigos_label": "0101000035"},
+    {"contrato_id": "caruaru", "nome": "Caruaru (PE)", "filiais": ["0101000004", "0101000037"], "codigos_label": "0101000004 / 0101000037"},
+    {"contrato_id": "cuiaba", "nome": "Cuiabá (MT)", "filiais": ["0104000006"], "codigos_label": "0104000006"},
+    {"contrato_id": "garanhuns", "nome": "Garanhuns (PE)", "filiais": ["0101000002"], "codigos_label": "0101000002"},
+    {"contrato_id": "jaboatao", "nome": "Jaboatão dos Guararapes (PE)", "filiais": ["0101000033"], "codigos_label": "0101000033"},
+    {"contrato_id": "jequie", "nome": "I9 Jequié (BA)", "filiais": ["0601000001"], "codigos_label": "0601000001"},
+    {"contrato_id": "olinda", "nome": "Olinda (PE)", "filiais": ["0101000028", "0101000038"], "codigos_label": "0101000028 / 0101000038"},
+    {"contrato_id": "paulista", "nome": "I9Paulista (PE)", "filiais": ["0201000002"], "codigos_label": "0201000002"},
+    {"contrato_id": "vitoria", "nome": "Vitória de St° Antão (PE)", "filiais": ["0101000036"], "codigos_label": "0101000036"},
+    {"contrato_id": "pesqueira", "nome": "Pesqueira (PE)", "filiais": ["0101000019"], "codigos_label": "0101000019"},
+    {"contrato_id": "canela", "nome": "Canela (RS)", "filiais": ["0199000012"], "codigos_label": "0199000012"},
+    {"contrato_id": "novo hamburgo", "nome": "Novo Hamburgo (RS)", "filiais": ["0102000012"], "codigos_label": "0102000012"},
 ]
 CONTRATOS_MAP: Dict[str, Dict[str, Any]] = {c["contrato_id"]: c for c in CONTRATOS_OPERACIONAIS}
+
+# Lista ÚNICA e SEM DUPLICIDADES para o seletor de Cidade / Unidade na interface (12 Cidades + 9 Unidades Corporativas = 21 itens únicos)
+UNIDADES_UNIFICADAS: List[Dict[str, Any]] = [
+    *[
+        {
+            "escopo": f"contrato:{c['contrato_id']}",
+            "contrato_id": c["contrato_id"],
+            "nome": c["nome"],
+            "codigos_label": c["codigos_label"],
+            "filiais": list(c["filiais"]),
+            "tem_telemetria": True,
+            "grupo": "Cidades Operacionais (c/ GPS de Saída)",
+        }
+        for c in CONTRATOS_OPERACIONAIS
+    ],
+    *[
+        {
+            "escopo": f["codigo"],
+            "contrato_id": "",
+            "nome": f["nome"],
+            "codigos_label": f["codigo"],
+            "filiais": [f["codigo"]],
+            "tem_telemetria": False,
+            "grupo": "Unidades Corporativas & Especializadas",
+        }
+        for f in FILIAIS_OFICIAIS
+        if not f["tem_telemetria"]
+    ],
+]
 
 
 # ==============================================================================
@@ -917,8 +947,8 @@ def resolver_escopo_filiais(escopo: str) -> Dict[str, Any]:
             "filial_unica": None,
             "contrato_unico": None,
         }
-    if esc.startswith("contrato:"):
-        cid = esc.split(":", 1)[1].lower().strip()
+    if esc.startswith("contrato:") or esc.lower() in CONTRATOS_MAP:
+        cid = esc.split(":", 1)[1].lower().strip() if esc.startswith("contrato:") else esc.lower().strip()
         c_info = CONTRATOS_MAP.get(cid)
         if not c_info:
             raise ValueError(f"Contrato desconhecido: {cid}")
@@ -927,8 +957,8 @@ def resolver_escopo_filiais(escopo: str) -> Dict[str, Any]:
             if leg_cid == cid and leg_cod not in fils:
                 fils.append(leg_cod)
         return {
-            "escopo": esc,
-            "titulo": c_info["nome"],
+            "escopo": f"contrato:{cid}",
+            "titulo": f"{c_info['nome']} ({c_info['codigos_label']})",
             "filiais": fils,
             "contratos": [cid],
             "filial_unica": None,
@@ -1177,6 +1207,16 @@ def sincronizar_girosplus_readonly(
 # 4. MOTOR DE CRUZAMENTO: SAÍDAS DE VEÍCULOS x VISTORIAS x AUDITORIA x PROTHEUS
 # ==============================================================================
 
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * (math.sin(dl / 2.0) ** 2)
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
 def _extrair_saidas_caminhao_painel(cam: Dict[str, Any], data_iso: str) -> List[Dict[str, Any]]:
     """Extrai 1 ou 2 eventos de saída operacional de um caminhão do painel_tempos."""
     placa = formatar_placa_hifen(cam.get("placa"))
@@ -1191,6 +1231,7 @@ def _extrair_saidas_caminhao_painel(cam: Dict[str, Any], data_iso: str) -> List[
     turno_cam = str(cam.get("turno") or "DIURNO").upper()
     timeline = cam.get("timeline") or []
     motorista = str(cam.get("motorista") or "Não informado")
+    tipo_veic = str(cam.get("tipo_veiculo") or "Coletor").strip()
     setores_nomes = ", ".join(
         str(sa.get("codigo") or "") for sa in (cam.get("setores_atendidos") or []) if sa.get("codigo")
     )
@@ -1222,13 +1263,15 @@ def _extrair_saidas_caminhao_painel(cam: Dict[str, Any], data_iso: str) -> List[
                 if s1 and s2:
                     saidas.append({
                         "placa": placa, "turno": "DIURNO", "saida_dt": s1, "chegada_dt": c1,
-                        "motorista": motorista, "setores": setores_nomes, "km_rodado": round(km_tot / 2.0, 1),
-                        "origem_saida": "INLOG_TELEMETRIA",
+                        "motorista": motorista, "tipo_veiculo": tipo_veic,
+                        "setores": setores_nomes, "km_rodado": round(km_tot / 2.0, 1),
+                        "origem_saida": "TELEMETRIA_COLETA",
                     })
                     saidas.append({
                         "placa": placa, "turno": "NOTURNO", "saida_dt": s2, "chegada_dt": c2,
-                        "motorista": motorista, "setores": setores_nomes, "km_rodado": round(km_tot / 2.0, 1),
-                        "origem_saida": "INLOG_TELEMETRIA",
+                        "motorista": motorista, "tipo_veiculo": tipo_veic,
+                        "setores": setores_nomes, "km_rodado": round(km_tot / 2.0, 1),
+                        "origem_saida": "TELEMETRIA_COLETA",
                     })
                     return saidas
 
@@ -1247,11 +1290,181 @@ def _extrair_saidas_caminhao_painel(cam: Dict[str, Any], data_iso: str) -> List[
         "saida_dt": saida_str,
         "chegada_dt": str(cam.get("chegada_garagem") or ""),
         "motorista": motorista,
+        "tipo_veiculo": tipo_veic,
         "setores": setores_nomes,
         "km_rodado": round(km_tot, 1),
-        "origem_saida": "INLOG_TELEMETRIA",
+        "origem_saida": "TELEMETRIA_COLETA",
     })
     return saidas
+
+
+def _coletar_saidas_frota_complementar_dia(
+    engine: Any,
+    cid_t: str,
+    d_t: str,
+    placas_ja_processadas: Set[str],
+    placas_vistoriadas_dia: Set[str],
+    veiculos_tipo_map: Dict[str, str],
+    motoristas_map: Dict[str, str],
+    ref_coords: Tuple[float, float],
+    garagens_cid: List[Dict[str, Any]],
+    forcar_inlog: bool = False,
+) -> Tuple[List[Dict[str, Any]], Set[str]]:
+    """
+    Detecta saídas reais de veículos da cidade que não fazem parte da malha domiciliar do painel_tempos
+    (ex.: Caçambas, Poliguindastes, Roll-On, Tanque Pipa, Carrocerias, Varredeiras, Apoio).
+    Retorna (lista_de_eventos_de_saida, conjunto_de_placas_com_gps_retidas_na_garagem).
+    """
+    inlog_svc = getattr(engine, "inlog", None)
+    if inlog_svc is None:
+        return [], set()
+
+    placas_cand: Set[str] = set(placas_vistoriadas_dia)
+    rd_saida_macro: Dict[str, str] = {}
+    rd_operacao_map: Dict[str, str] = {}
+    rt_mot_map: Dict[str, str] = {}
+
+    try:
+        for v in (inlog_svc.get_veiculos_tempo_real(contrato_id=cid_t, operacao="TODAS", force_refresh=False) or []):
+            pl = formatar_placa_hifen(v.get("placaVeiculo") or v.get("identificadorVeiculo"))
+            if pl:
+                placas_cand.add(pl)
+                mat = str(v.get("matriculaMotorista") or "").strip()
+                if mat and mat in motoristas_map:
+                    rt_mot_map[pl] = motoristas_map[mat]
+    except Exception:
+        pass
+
+    try:
+        for item in (inlog_svc.get_relatorio_diario(d_t, contrato_id=cid_t, force_refresh=False) or []):
+            pl = formatar_placa_hifen(item.get("placa") or item.get("veiculo"))
+            if not pl:
+                continue
+            placas_cand.add(pl)
+            op_s = str(item.get("setor") or item.get("operacao") or item.get("grupoControle") or "").strip()
+            if op_s and pl not in rd_operacao_map:
+                rd_operacao_map[pl] = op_s
+            for mc in (item.get("macros") or []):
+                desc_m = _norm_ascii(mc.get("descricao") or mc.get("macro") or "").upper()
+                if "SAIDA" in desc_m and "GARAGEM" in desc_m:
+                    dt_m = _parse_dt_str(str(mc.get("dataHora") or "").replace("T", " ")[:19])
+                    if dt_m:
+                        s_fmt = dt_m.strftime("%Y-%m-%d %H:%M:%S")
+                        if pl not in rd_saida_macro or s_fmt < rd_saida_macro[pl]:
+                            rd_saida_macro[pl] = s_fmt
+    except Exception:
+        pass
+
+    faltantes = sorted(placas_cand - placas_ja_processadas)
+    if not faltantes:
+        return [], set()
+
+    ref_lat, ref_lon = ref_coords
+    gps_map: Dict[str, List[Dict[str, Any]]] = {}
+
+    with ThreadPoolExecutor(max_workers=min(5, len(faltantes))) as pool:
+        futs = {
+            pool.submit(inlog_svc.get_historico_gps_janela_operacional, pl, d_t, cid_t, forcar_inlog): pl
+            for pl in faltantes
+        }
+        for fut in as_completed(futs):
+            pl = futs[fut]
+            try:
+                gps_map[pl] = fut.result() or []
+            except Exception:
+                gps_map[pl] = []
+
+    evs_out: List[Dict[str, Any]] = []
+    retidas_garagem: Set[str] = set()
+
+    for pl in faltantes:
+        pts_raw = gps_map.get(pl) or []
+        pts: List[Tuple[datetime, float, float, float, str]] = []
+        for p in pts_raw:
+            lat = float(p.get("latitude") or 0.0)
+            lon = float(p.get("longitude") or 0.0)
+            dt_p = _parse_dt_str(str(p.get("dataHora") or "").replace("T", " ")[:19])
+            if (lat == 0.0 and lon == 0.0) or dt_p is None:
+                continue
+            if ref_lat != 0.0 and ref_lon != 0.0:
+                if _haversine_m(ref_lat, ref_lon, lat, lon) > 65000.0:
+                    continue
+            vel = float(p.get("velocidade") or 0.0)
+            mot_p = str(p.get("motorista") or "").strip()
+            if not mot_p:
+                mat_p = str(p.get("matriculaMotorista") or "").strip()
+                mot_p = motoristas_map.get(mat_p, "")
+            pts.append((dt_p, lat, lon, vel, mot_p))
+
+        if len(pts) < 2:
+            continue
+        pts.sort(key=lambda x: x[0])
+
+        # Calcula km rodado e deslocamento máximo a partir da origem/garagem
+        km_tot = 0.0
+        lat0, lon0 = pts[0][1], pts[0][2]
+        gar_ref = None
+        raio_gar = 280.0
+        for g in garagens_cid:
+            glat, glon = float(g.get("lat") or 0.0), float(g.get("lon") or 0.0)
+            rg = max(220.0, float(g.get("raio_m") or 280.0))
+            if _haversine_m(lat0, lon0, glat, glon) <= rg + 150.0:
+                gar_ref = (glat, glon)
+                raio_gar = rg
+                break
+        base_lat, base_lon = gar_ref if gar_ref else (lat0, lon0)
+
+        desloc_max_m = 0.0
+        mot_nome = rt_mot_map.get(pl, "")
+        for idx in range(len(pts)):
+            dt_i, la_i, lo_i, _, m_i = pts[idx]
+            if m_i and not mot_nome:
+                mot_nome = m_i
+            d_base = _haversine_m(base_lat, base_lon, la_i, lo_i)
+            if d_base > desloc_max_m:
+                desloc_max_m = d_base
+            if idx > 0:
+                d_seg = _haversine_m(pts[idx - 1][1], pts[idx - 1][2], la_i, lo_i)
+                if d_seg <= 8000.0:
+                    km_tot += d_seg / 1000.0
+
+        # Se rodou menos de 0,8 km e não se afastou 300m da base/garagem -> ficou retido no pátio/oficina!
+        if km_tot < 0.8 and desloc_max_m < 300.0:
+            retidas_garagem.add(pl)
+            continue
+
+        # Determina horário real de saída da base/garagem
+        saida_dt_str = rd_saida_macro.get(pl, "")
+        if not saida_dt_str:
+            limiar_saida = (raio_gar + 70.0) if gar_ref else 200.0
+            dt_chosen = None
+            for dt_i, la_i, lo_i, vel_i, _ in pts:
+                dist_b = _haversine_m(base_lat, base_lon, la_i, lo_i)
+                if dist_b >= limiar_saida or (not gar_ref and vel_i >= 10.0 and dist_b >= 100.0):
+                    dt_chosen = dt_i
+                    break
+            if dt_chosen is None:
+                dt_chosen = pts[0][0]
+            saida_dt_str = dt_chosen.strftime("%Y-%m-%d %H:%M:%S")
+
+        chegada_dt_str = pts[-1][0].strftime("%Y-%m-%d %H:%M:%S")
+        dt_saida_obj = _parse_dt_str(saida_dt_str) or pts[0][0]
+        turno_ev = "NOTURNO" if dt_saida_obj.hour >= 15 else "DIURNO"
+        tipo_v = veiculos_tipo_map.get(pl) or "Frota Operacional"
+
+        evs_out.append({
+            "placa": pl,
+            "turno": turno_ev,
+            "saida_dt": saida_dt_str,
+            "chegada_dt": chegada_dt_str,
+            "motorista": mot_nome or "Não informado",
+            "tipo_veiculo": tipo_v,
+            "setores": rd_operacao_map.get(pl) or tipo_v,
+            "km_rodado": round(km_tot, 1),
+            "origem_saida": "FROTA_GPS",
+        })
+
+    return evs_out, retidas_garagem
 
 
 def _parear_vistoria_para_saida(
@@ -1379,6 +1592,39 @@ def analisar_painel_vistorias(
                 (esc_info["filial_unica"], d_30),
             ).fetchall():
                 placas_subfilial.add(str(rp["placa"]))
+
+        # Metadados auxiliares da frota (tipo de veículo, motoristas, coordenadas e garagens das cidades)
+        veiculos_tipo_map: Dict[str, str] = {}
+        motoristas_map_db: Dict[str, str] = {}
+        coords_contratos_db: Dict[str, Tuple[float, float]] = {}
+        garagens_contratos_db: Dict[str, List[Dict[str, Any]]] = {}
+        try:
+            for rv in conn.execute("SELECT placa, tipo, modelo FROM inlog_veiculos").fetchall():
+                pl_v = formatar_placa_hifen(rv["placa"])
+                tp_v = str(rv["tipo"] or rv["modelo"] or "").strip()
+                if pl_v and tp_v:
+                    veiculos_tipo_map[pl_v] = tp_v
+        except Exception:
+            pass
+        try:
+            for rm in conn.execute("SELECT matricula, nome FROM inlog_motoristas").fetchall():
+                if rm["matricula"] and rm["nome"]:
+                    motoristas_map_db[str(rm["matricula"]).strip()] = str(rm["nome"]).strip()
+        except Exception:
+            pass
+        try:
+            for rc in conn.execute("SELECT id, centro_lat, centro_lon FROM contratos").fetchall():
+                coords_contratos_db[str(rc["id"]).lower().strip()] = (
+                    float(rc["centro_lat"] or 0.0),
+                    float(rc["centro_lon"] or 0.0),
+                )
+        except Exception:
+            pass
+        try:
+            for rg in conn.execute("SELECT contrato_id, garagens_json FROM cidades_geofences").fetchall():
+                garagens_contratos_db[str(rg["contrato_id"]).lower().strip()] = json.loads(rg["garagens_json"] or "[]")
+        except Exception:
+            pass
     finally:
         conn.close()
 
@@ -1437,13 +1683,20 @@ def analisar_painel_vistorias(
         if not contratos_exec and not vistorias_periodo and not rows_saidas_manuais:
             notas_aviso.append("Importe CSV(s) do GirosPlus, sincronize o GirosPlus ou selecione uma cidade específica para cruzar saídas de veículos.")
 
+    placas_retidas_por_dia_cid: Set[Tuple[str, str, str]] = set()
+    placas_vist_por_cid_dia: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+    for r in rows_vist_ext:
+        if r.get("contrato_id") and r.get("data_iso") and r.get("placa"):
+            placas_vist_por_cid_dia[(r["contrato_id"], r["data_iso"])].add(r["placa"])
+
     if engine is not None and contratos_exec:
         tarefas = [(cid, d_iso) for cid in contratos_exec for d_iso in dias]
         total_passos = max(1, len(tarefas))
         concluidos = 0
 
-        def _buscar_dia_contrato(cid_t: str, d_t: str) -> Tuple[str, str, List[Dict[str, Any]], Optional[str]]:
+        def _buscar_dia_contrato(cid_t: str, d_t: str) -> Tuple[str, str, List[Dict[str, Any]], Set[str], Optional[str]]:
             evs: List[Dict[str, Any]] = []
+            placas_pt: Set[str] = set()
             try:
                 res_pt = painel_tempos.calcular_painel_dia_cidade(
                     engine=engine,
@@ -1454,21 +1707,51 @@ def analisar_painel_vistorias(
                 c_fils = CONTRATOS_MAP.get(cid_t, {}).get("filiais") or [""]
                 fil_pad = esc_info["filial_unica"] or c_fils[0]
                 for cam in (res_pt.get("caminhoes") or []):
+                    pl_c = formatar_placa_hifen(cam.get("placa"))
+                    if pl_c:
+                        placas_pt.add(pl_c)
                     for ev in _extrair_saidas_caminhao_painel(cam, d_t):
                         if esc_info["filial_unica"] and esc_info["contrato_unico"] in ("caruaru", "olinda") and placas_subfilial:
                             if ev["placa"] not in placas_subfilial:
                                 continue
+                        if not ev.get("tipo_veiculo") or ev["tipo_veiculo"] == "Coletor":
+                            ev["tipo_veiculo"] = veiculos_tipo_map.get(ev["placa"], ev.get("tipo_veiculo") or "Compactador")
                         ev["contrato_id"] = cid_t
                         ev["data_iso"] = d_t
                         ev["filial_codigo"] = fil_pad
                         evs.append(ev)
-                return cid_t, d_t, evs, None
+
+                # Complementa com os demais veículos da frota da cidade (Caçambas, Poliguindastes, Roll-On, Pipa, Apoio)
+                evs_comp, retidas_set = _coletar_saidas_frota_complementar_dia(
+                    engine=engine,
+                    cid_t=cid_t,
+                    d_t=d_t,
+                    placas_ja_processadas=placas_pt,
+                    placas_vistoriadas_dia=placas_vist_por_cid_dia.get((cid_t, d_t), set()),
+                    veiculos_tipo_map=veiculos_tipo_map,
+                    motoristas_map=motoristas_map_db,
+                    ref_coords=coords_contratos_db.get(cid_t, (0.0, 0.0)),
+                    garagens_cid=garagens_contratos_db.get(cid_t, []),
+                    forcar_inlog=forcar_inlog,
+                )
+                for ev in evs_comp:
+                    if esc_info["filial_unica"] and esc_info["contrato_unico"] in ("caruaru", "olinda") and placas_subfilial:
+                        if ev["placa"] not in placas_subfilial:
+                            continue
+                    ev["contrato_id"] = cid_t
+                    ev["data_iso"] = d_t
+                    ev["filial_codigo"] = fil_pad
+                    evs.append(ev)
+
+                return cid_t, d_t, evs, retidas_set, None
             except Exception as exc_pt:
-                return cid_t, d_t, [], f"Saídas {cid_t}/{d_t}: {exc_pt}"
+                return cid_t, d_t, [], set(), f"Saídas {cid_t}/{d_t}: {exc_pt}"
 
         if len(tarefas) == 1:
-            c_t, d_t, evs_t, err_t = _buscar_dia_contrato(tarefas[0][0], tarefas[0][1])
+            c_t, d_t, evs_t, ret_t, err_t = _buscar_dia_contrato(tarefas[0][0], tarefas[0][1])
             _emit(45.0, f"Cruzando saídas de veículos: {c_t.upper()} ({d_t})...")
+            for pl_r in ret_t:
+                placas_retidas_por_dia_cid.add((c_t, d_t, pl_r))
             if err_t:
                 notas_aviso.append(err_t)
             elif evs_t:
@@ -1478,8 +1761,10 @@ def analisar_painel_vistorias(
                 futs = {pool.submit(_buscar_dia_contrato, c_t, d_t): (c_t, d_t) for c_t, d_t in tarefas}
                 for fut in as_completed(futs):
                     concluidos += 1
-                    c_t, d_t, evs_t, err_t = fut.result()
+                    c_t, d_t, evs_t, ret_t, err_t = fut.result()
                     _emit(15.0 + (concluidos / total_passos) * 65.0, f"Cruzando saídas: {c_t.upper()} ({d_t})...")
+                    for pl_r in ret_t:
+                        placas_retidas_por_dia_cid.add((c_t, d_t, pl_r))
                     if err_t:
                         notas_aviso.append(err_t)
                     elif evs_t:
@@ -1570,6 +1855,7 @@ def analisar_painel_vistorias(
                 vistorias_pareadas_por_id[vist["recno_id"]] = {
                     "saida_dt": ev["saida_dt"],
                     "saida_hhmm": s_dt.strftime("%H:%M"),
+                    "km_rodado": ev.get("km_rodado", 0.0),
                     "fez_antes_de_sair": fez_antes,
                     "delta_saida_min": delta_min,
                     "saiu_sem_auditoria": saiu_sem_aud,
@@ -1586,6 +1872,7 @@ def analisar_painel_vistorias(
                 "filial_codigo": vist["filial_codigo"] if vist else ev.get("filial_codigo", ""),
                 "cidade_nome": info_fil_ev["nome"],
                 "placa": ev["placa"],
+                "tipo_veiculo": ev.get("tipo_veiculo") or veiculos_tipo_map.get(ev["placa"], ""),
                 "turno": ev["turno"],
                 "motorista_telemetria": ev["motorista"],
                 "setores": ev["setores"],
@@ -1709,6 +1996,16 @@ def analisar_painel_vistorias(
         else:
             st_atend = "SEM_ATENDIMENTO"
 
+        cid_v_eff = v.get("contrato_id") or info_f.get("contrato_id") or ""
+        if pareado is not None:
+            sit_op = "SAIU_RUA"
+        elif cid_v_eff and (cid_v_eff, v["data_iso"], v["placa"]) in placas_retidas_por_dia_cid:
+            sit_op = "RETIDO_GARAGEM"
+        elif cid_v_eff:
+            sit_op = "SEM_SINAL_GPS"
+        else:
+            sit_op = "SEM_TELEMETRIA"
+
         row_tratada = {
             "recno_id": v["recno_id"],
             "data_iso": v["data_iso"],
@@ -1717,10 +2014,11 @@ def analisar_painel_vistorias(
             "vistoria_dt": v["vistoria_dt"],
             "turno": t_key,
             "placa": v["placa"],
+            "tipo_veiculo": veiculos_tipo_map.get(v["placa"], ""),
             "ordem": v.get("ordem") or "",
             "filial_codigo": v["filial_codigo"],
             "cidade_nome": info_f["nome"],
-            "contrato_id": v.get("contrato_id") or info_f.get("contrato_id") or "",
+            "contrato_id": cid_v_eff,
             "responsavel": v.get("responsavel") or "",
             "protheus": v.get("protheus") or "",
             "visto": v.get("visto") or "",
@@ -1743,7 +2041,9 @@ def analisar_painel_vistorias(
             "dias_reincidencia": sorted(reinc_dias),
             "protheus_anterior": sorted(protheus_ant),
             "saiu_operar": pareado is not None,
+            "situacao_operacao": sit_op,
             "saida_hhmm": pareado["saida_hhmm"] if pareado else "-",
+            "km_rodado_veic": pareado.get("km_rodado", 0.0) if pareado else 0.0,
             "fez_antes_de_sair": pareado["fez_antes_de_sair"] if pareado else None,
             "saiu_sem_auditoria": pareado["saiu_sem_auditoria"] if pareado else None,
             "status_saida": pareado["status_saida"] if pareado else "NAO_CRUZADO",
@@ -1953,6 +2253,7 @@ def analisar_painel_vistorias(
             "icf_nota": icf_geral,
         },
         "saidas_cruzadas": saidas_cruzadas,
+        "retidos_com_vistoria": [v for v in vistorias_tratadas if not v["saiu_operar"]],
         "problemas": problemas_detalhados,
         "cidades": cidades_out,
         "vistorias": vistorias_tratadas,
@@ -2201,7 +2502,18 @@ def obter_catalogo_e_resumo() -> Dict[str, Any]:
         except Exception:
             lt["filiais"] = []
 
+    unidades_out = []
+    for u in UNIDADES_UNIFICADAS:
+        fils_u = list(u["filiais"])
+        if u["contrato_id"]:
+            for leg_c, (_, leg_cid) in FILIAIS_LEGADAS_CONTRATO.items():
+                if leg_cid == u["contrato_id"] and leg_c not in fils_u:
+                    fils_u.append(leg_c)
+        qtd_u = sum(fil_counts.get(fc, 0) for fc in fils_u)
+        unidades_out.append({**u, "qtd_banco": qtd_u})
+
     return {
+        "unidades": unidades_out,
         "filiais": [{**f, "qtd_banco": fil_counts.get(f["codigo"], 0)} for f in FILIAIS_OFICIAIS],
         "contratos": CONTRATOS_OPERACIONAIS,
         "banco": {

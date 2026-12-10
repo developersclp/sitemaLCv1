@@ -245,11 +245,11 @@
     gap: 14px;
 }
 
-/* KPI GRID */
+/* KPI GRID (6 KPIs objetivos em linha única) */
 .pv-kpi-grid {
     display: grid;
-    grid-template-columns: repeat(8, minmax(0, 1fr));
-    gap: 9px;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
 }
 .pv-kpi-card {
     background: #FFFFFF;
@@ -560,11 +560,35 @@
     color: #64748B;
 }
 
+.pv-rules-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+}
+.pv-rule-box {
+    background: #F8FAFC;
+    border: 1px solid #E2E8F0;
+    border-left: 4px solid #008844;
+    border-radius: 8px;
+    padding: 11px 13px;
+    font-size: 0.75rem;
+    line-height: 1.48;
+    color: #334155;
+}
+.pv-rule-box h5 {
+    margin: 0 0 5px;
+    font-size: 0.81rem;
+    font-weight: 800;
+    color: #0F172A;
+}
+
 @media (max-width: 1200px) {
-    .pv-kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .pv-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 768px) {
     .pv-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .pv-bi-grid { grid-template-columns: 1fr; }
+    .pv-rules-grid { grid-template-columns: 1fr; }
     .pv-search-input { min-width: 100%; }
 }
