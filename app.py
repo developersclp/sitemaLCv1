@@ -32,6 +32,7 @@ import inlog_editor_rotas
 import malha_rotas
 import painel_tempos
 import painel_tempos_pdf
+import painel_vistorias
 import snapshots
 from inlog_service import InlogService, formatar_placa_hifen, identificar_contrato
 from engine import HeatmapEngine
@@ -165,8 +166,13 @@ LOGIN_PAGE = """<!DOCTYPE html>
                 body: JSON.stringify({ password })
             });
             const res = await resp.json();
-            if (res.sucesso) window.location.href = res.redirect || '/';
-            else document.getElementById('errBox').style.display = 'block';
+            if (res.sucesso) {
+                const nextUrl = new URLSearchParams(window.location.search).get('next');
+                const safeNext = (nextUrl && nextUrl.startsWith('/') && !nextUrl.startsWith('//')) ? nextUrl : null;
+                window.location.href = safeNext || res.redirect || '/';
+            } else {
+                document.getElementById('errBox').style.display = 'block';
+            }
         });
     </script>
 </body>
@@ -185,6 +191,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <link rel="stylesheet" href="/static/correcao_rotas.css?v=__STATIC_VER__" />
     <link rel="stylesheet" href="/static/painel_tempos.css?v=__STATIC_VER__" />
+    <link rel="stylesheet" href="/static/painel_vistorias.css?v=__STATIC_VER__" />
     <script defer src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -675,11 +682,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
         body.modo-link-compartilhado #btnVisaoGeral,
         body.modo-link-compartilhado #btnPainelIndicadores,
         body.modo-link-compartilhado #btnCentralInlog,
+        body.modo-link-compartilhado #btnAbrirPainelVistorias,
+        body.modo-link-compartilhado #btnMenuVistorias,
+        body.nao-admin #btnAbrirPainelVistorias,
+        body.nao-admin #btnMenuVistorias,
         body.modo-link-compartilhado #btnSairAdmin { display: none !important; }
         body.modo-link-compartilhado #btnBaixarCsvLink { display: inline-flex !important; }
         body.modo-link-compartilhado #btnAbrirPainelTempos { display: inline-flex !important; }
         body.modo-link-compartilhado #secCamadasInlog { display: none !important; }
 
+        .btn-painel-vistorias {
+            background: linear-gradient(135deg, #008844, #059669);
+            color: #FFFFFF;
+            border: 1px solid #007038;
+            border-radius: 7px;
+            padding: 0 10px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            height: 30px;
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .btn-painel-vistorias:hover { filter: brightness(1.06); }
         .btn-painel-tempos {
             background: linear-gradient(135deg, #0F766E, #0D9488);
             color: #FFFFFF;
@@ -1217,6 +1244,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
                             <span class="hdr-menu-sub">Mensal, Parcial 01–15 e Diretoria</span>
                         </span>
                     </a>
+                    <button type="button" class="hdr-menu-item" id="btnMenuVistorias" title="Painel completo de Vistorias GirosPlus × Saídas (somente perfis logados)">
+                        <span class="hdr-menu-ico">🛡️</span>
+                        <span class="hdr-menu-text">
+                            <span class="hdr-menu-title">Vistorias &amp; Auditoria</span>
+                            <span class="hdr-menu-sub">CSVs GirosPlus × Saídas &amp; Atendimentos</span>
+                        </span>
+                    </button>
                     <div class="hdr-menu-divider"></div>
                     <button type="button" class="hdr-menu-item" id="btnPainelIndicadores" title="Abrir Painel de Indicadores e exportar Excel completo por cidade">
                         <span class="hdr-menu-ico">📈</span>
@@ -1247,6 +1281,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </button>
             <button type="button" class="btn-inlog" id="btnCentralInlog" title="Central de Módulos da API Inlog">
                 📡 Central Inlog
+            </button>
+            <button type="button" class="btn-painel-vistorias" id="btnAbrirPainelVistorias" title="Abrir Painel Completo de Vistorias (GirosPlus × Saídas de Frota · Somente Perfis Logados)">
+                🛡️ Vistorias
             </button>
             <button type="button" class="btn-painel-tempos" id="btnAbrirPainelTempos" title="Abrir Painel Completo de Tempos (Setores, Caminhões, Trajeto, Garagem e Aterro)">
                 ⏱️ Gestão de Tempos
@@ -4434,6 +4471,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </script>
     <script src="/static/correcao_rotas.js?v=__STATIC_VER__"></script>
     <script src="/static/painel_tempos.js?v=__STATIC_VER__"></script>
+    <script src="/static/painel_vistorias.js?v=__STATIC_VER__"></script>
 </body>
 </html>
 """
@@ -4577,6 +4615,8 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             "correcao_rotas.css",
             "painel_tempos.js",
             "painel_tempos.css",
+            "painel_vistorias.js",
+            "painel_vistorias.css",
             "fechamento_coleta.js",
             "fechamento_coleta.css",
         ):
@@ -4585,15 +4625,29 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 mtimes.append(int(os.path.getmtime(fp)))
         return str(max(mtimes)) if mtimes else "1"
 
-    def _render_html_com_lock(self, shared_lock: Dict[str, Any]) -> bytes:
-        script_tag = f"<script>window.__SHARED_LOCK__ = {json.dumps(shared_lock, ensure_ascii=False)};</script>"
+    def _exigir_admin_logado(self) -> bool:
+        """Exige sessão administrativa autenticada via cookie lc_admin_auth."""
+        is_admin, _, _ = self._obter_sessao()
+        return bool(is_admin)
+
+    def _render_html_com_lock(self, shared_lock: Dict[str, Any], is_admin: bool = False, open_vistorias: bool = False) -> bytes:
+        admin_flag = bool(is_admin and not (shared_lock and shared_lock.get("active")))
+        script_tag = (
+            f"<script>"
+            f"window.__SHARED_LOCK__ = {json.dumps(shared_lock, ensure_ascii=False)};"
+            f"window.__IS_ADMIN__ = {json.dumps(admin_flag)};"
+            f"window.__OPEN_VISTORIAS__ = {json.dumps(bool(open_vistorias and admin_flag))};"
+            f"</script>"
+        )
         ver_static = self._obter_static_ver()
-        return (
+        html_out = (
             HTML_PAGE
             .replace("<!-- __SHARED_LOCK_INIT__ -->", script_tag)
             .replace("__STATIC_VER__", ver_static)
-            .encode("utf-8")
         )
+        if not admin_flag:
+            html_out = html_out.replace("<body>", '<body class="nao-admin">', 1)
+        return html_out.encode("utf-8")
 
     def log_message(self, format, *args):
         # Log conciso das requisições no console operacional
@@ -4795,7 +4849,16 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
                 alvo = "/login?locked=1" if viewer_lock is not None else "/login"
                 self._redirect(alvo)
                 return
-            self._send_html(self._render_html_com_lock({"active": False}))
+            self._send_html(self._render_html_com_lock({"active": False}, is_admin=self._exigir_admin_logado()))
+            return
+
+        # 1a. Rota Direta para Painel de Vistorias (ESTRITAMENTE perfis administrativos logados)
+        if path == "/vistorias":
+            if not self._exigir_admin_logado():
+                alvo = "/login?locked=1" if viewer_lock is not None else "/login?next=/vistorias"
+                self._redirect(alvo)
+                return
+            self._send_html(self._render_html_com_lock({"active": False}, is_admin=True, open_vistorias=True))
             return
 
         # 1b. Sistema Integrado de Fechamento de Coleta (Somente Admin)
@@ -5198,6 +5261,57 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/fechamento/historico":
             self._send_json({"sucesso": True, "historico": fechamento_coleta.listar_historico()})
             return
+
+        # 4b. APIs do Painel Completo de Vistorias (ESTRITAMENTE perfis logados Admin)
+        if path.startswith("/api/vistorias/"):
+            if not self._exigir_admin_logado():
+                self._send_json({"sucesso": False, "erro": "Acesso restrito a perfis administrativos logados."}, status=403)
+                return
+
+            if path == "/api/vistorias/catalogo":
+                self._send_json({"sucesso": True, **painel_vistorias.obter_catalogo_e_resumo()})
+                return
+
+            if path == "/api/vistorias/lotes":
+                self._send_json({"sucesso": True, "lotes": painel_vistorias.obter_catalogo_e_resumo().get("lotes", [])})
+                return
+
+            if path == "/api/vistorias/job-status":
+                job_id = query.get("job_id", [""])[0].strip()
+                st = painel_vistorias.obter_status_job(job_id)
+                if not st:
+                    self._send_json({"sucesso": False, "erro": "Job de vistorias não encontrado ou expirado."}, status=404)
+                    return
+                self._send_json({"sucesso": True, **st})
+                return
+
+            if path in ("/api/vistorias/exportar-excel", "/api/vistorias/exportar-pdf", "/api/vistorias/exportar-csv"):
+                job_id = query.get("job_id", [""])[0].strip()
+                job = painel_vistorias.obter_status_job(job_id) if job_id else None
+                if not job or job.get("status") != "done" or not job.get("resultado"):
+                    self._send_json({"sucesso": False, "erro": "Execute a análise antes de exportar."}, status=400)
+                    return
+                dados_exp = job["resultado"]
+                if path == "/api/vistorias/exportar-excel":
+                    arq_bytes, filename = painel_vistorias.gerar_excel_painel_vistorias(dados_exp)
+                    ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                elif path == "/api/vistorias/exportar-pdf":
+                    arq_bytes, filename = painel_vistorias.gerar_pdf_painel_vistorias(dados_exp)
+                    ctype = "application/pdf"
+                else:
+                    arq_bytes, filename = painel_vistorias.gerar_csv_tratado_vistorias(dados_exp)
+                    ctype = "text/csv; charset=utf-8-sig"
+                safe_ascii = filename.replace('"', "")
+                quoted_utf8 = urllib.parse.quote(filename)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{quoted_utf8}')
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+                self.send_header("Content-Length", str(len(arq_bytes)))
+                self.end_headers()
+                self.wfile.write(arq_bytes)
+                return
 
         # 5. Status da Conexão Inlog
         if path == "/api/status":
@@ -5889,6 +6003,48 @@ class LocarRequestHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"sucesso": False, "erro": str(e)}, status=400)
             return
+
+        # 0f. APIs POST do Painel de Vistorias (ESTRITAMENTE perfis logados Admin)
+        if path.startswith("/api/vistorias/"):
+            if not self._exigir_admin_logado():
+                self._send_json({"sucesso": False, "erro": "Acesso restrito a perfis administrativos logados."}, status=403)
+                return
+            try:
+                if path == "/api/vistorias/importar-csv":
+                    res = painel_vistorias.importar_csvs_vistorias(dados.get("arquivos") or [])
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/importar-saidas":
+                    res = painel_vistorias.importar_saidas_manuais(
+                        dados.get("texto") or "",
+                        filial_padrao=dados.get("filial_padrao") or "",
+                        data_padrao=dados.get("data_padrao") or "",
+                    )
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/importar-agendamentos":
+                    res = painel_vistorias.importar_agendamentos_texto(dados.get("texto") or "")
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/sincronizar-giros":
+                    res = painel_vistorias.iniciar_job_sync_giros(dados or {})
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/analisar":
+                    res = painel_vistorias.iniciar_job_analise(engine=engine, params=dados or {})
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/tratativa":
+                    res = painel_vistorias.salvar_tratativa(dados or {})
+                    self._send_json({"sucesso": True, **res})
+                    return
+                if path == "/api/vistorias/lotes/excluir":
+                    ok = painel_vistorias.excluir_lote(dados.get("lote_id") or "")
+                    self._send_json({"sucesso": ok})
+                    return
+            except Exception as e:
+                self._send_json({"sucesso": False, "erro": str(e)}, status=400)
+                return
 
         self.send_response(404)
         self.end_headers()

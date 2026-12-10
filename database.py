@@ -789,6 +789,92 @@ def init_db():
                 atualizado_em TEXT,
                 PRIMARY KEY (contrato_key, ano, mes)
             );
+
+            CREATE TABLE IF NOT EXISTS vistorias_lotes (
+                id TEXT PRIMARY KEY,
+                origem TEXT NOT NULL,
+                nome_arquivo TEXT NOT NULL,
+                filiais_json TEXT,
+                data_min TEXT,
+                data_max TEXT,
+                qtd_lidos INTEGER DEFAULT 0,
+                qtd_novos INTEGER DEFAULT 0,
+                qtd_atualizados INTEGER DEFAULT 0,
+                criado_em TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vistorias_registros (
+                recno_id TEXT PRIMARY KEY,
+                lote_id TEXT,
+                data_iso TEXT NOT NULL,
+                hora TEXT NOT NULL,
+                vistoria_dt TEXT NOT NULL,
+                turno_estimado TEXT NOT NULL,
+                placa TEXT NOT NULL,
+                ordem TEXT,
+                filial_codigo TEXT NOT NULL,
+                contrato_id TEXT,
+                responsavel TEXT,
+                protheus TEXT,
+                visto TEXT,
+                nao_conformidades_raw TEXT,
+                itens_nc_json TEXT,
+                qtd_nc INTEGER DEFAULT 0,
+                gravidade_max TEXT DEFAULT 'NENHUMA',
+                obsv_raw TEXT,
+                auditor_usuario TEXT,
+                auditoria_dt TEXT,
+                auditoria_parecer TEXT,
+                tem_problema_obs INTEGER DEFAULT 0,
+                tem_problema INTEGER DEFAULT 0,
+                anomalia_massa INTEGER DEFAULT 0,
+                atualizado_em TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vist_filial_data ON vistorias_registros(filial_codigo, data_iso);
+            CREATE INDEX IF NOT EXISTS idx_vist_contrato_data ON vistorias_registros(contrato_id, data_iso);
+            CREATE INDEX IF NOT EXISTS idx_vist_placa_data ON vistorias_registros(placa, data_iso);
+
+            CREATE TABLE IF NOT EXISTS vistorias_agendamentos (
+                chave TEXT PRIMARY KEY,
+                placa TEXT NOT NULL,
+                agenda_iso TEXT,
+                etapa_codigo TEXT,
+                etapa_descricao TEXT,
+                filial_codigo TEXT NOT NULL,
+                contrato_id TEXT,
+                ordem TEXT,
+                data_registro_iso TEXT,
+                atualizado_em TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vag_filial ON vistorias_agendamentos(filial_codigo);
+            CREATE INDEX IF NOT EXISTS idx_vag_placa ON vistorias_agendamentos(placa);
+
+            CREATE TABLE IF NOT EXISTS vistorias_saidas_manuais (
+                chave TEXT PRIMARY KEY,
+                filial_codigo TEXT NOT NULL,
+                contrato_id TEXT,
+                data_iso TEXT NOT NULL,
+                placa TEXT NOT NULL,
+                turno TEXT NOT NULL,
+                saida_dt TEXT,
+                chegada_dt TEXT,
+                motorista TEXT,
+                setor_rota TEXT,
+                origem TEXT DEFAULT 'PORTARIA_CSV',
+                criado_em TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vsm_filial_data ON vistorias_saidas_manuais(filial_codigo, data_iso);
+
+            CREATE TABLE IF NOT EXISTS vistorias_tratativas (
+                recno_id TEXT PRIMARY KEY,
+                placa TEXT,
+                filial_codigo TEXT,
+                status_interno TEXT NOT NULL DEFAULT 'PENDENTE',
+                os_interna TEXT,
+                responsavel_tratativa TEXT,
+                observacao_gestor TEXT,
+                atualizado_em TEXT NOT NULL
+            );
         """
 
             cur = conn.cursor()
