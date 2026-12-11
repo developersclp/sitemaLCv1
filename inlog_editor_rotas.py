@@ -1498,6 +1498,29 @@ def _sector_draw(cluster_geoms: List[Any], style: str) -> Optional[Any]:
     return res if res.area >= 1.0 else None
 
 
+def _extrair_numero_setor_identif(texto: str) -> str:
+    """Extrai o número real do setor para compor o IDENTIFICADOR (ex.: 'SCDIST 12 QUI QZ 07.05.2026' -> '12'),
+    ignorando datas quinzenais (dd.mm.yyyy / dd/mm/yyyy) e anos de 4 dígitos."""
+    s = str(texto or "").strip()
+    if not s:
+        return "0"
+    # Remove datas (ex.: 07.05.2026, 07/05/2026, 2026-05-07) e anos isolados (ex.: 2026)
+    limpo = re.sub(r"\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b", " ", s)
+    limpo = re.sub(r"\b\d{4}[./-]\d{1,2}[./-]\d{1,2}\b", " ", limpo)
+    limpo = re.sub(r"\b(?:19|20)\d{2}\b", " ", limpo)
+    # Prioridade 1: número logo após o prefixo canônico do setor (SCDIST 12, SCDD 24, SCD 01, SETOR 04, etc.)
+    m_pref = re.search(
+        r"\b(?:SC[A-Z]{0,6}|SETOR|ROTA|DIST(?:RITO)?)\s*[-_]?\s*(\d{1,3})\b",
+        limpo,
+        re.IGNORECASE,
+    )
+    if m_pref:
+        return m_pref.group(1)
+    # Prioridade 2: primeiro número de 1 a 3 dígitos restante (evitando capturar ano/CEP)
+    m_num = re.search(r"\b(\d{1,3})\b", limpo) or re.search(r"(\d+)", limpo)
+    return m_num.group(1) if m_num else "0"
+
+
 def gerar_shapefile_setor_zip(
     gpkg_bytes: bytes,
     contrato_id: str,
@@ -1615,8 +1638,7 @@ def gerar_shapefile_setor_zip(
         if not setor_full:
             setor_full = str(setor_descricao_fallback or f"{contract_name} - {base_nick}").upper()
 
-        m_code = re.search(r"(\d+)\s*$", base_nick) or re.search(r"(\d+)", base_nick)
-        num_code = m_code.group(1) if m_code else "0"
+        num_code = _extrair_numero_setor_identif(base_nick)
         identifier = f"{contract_code}{num_code}"
         frequency = _sector_format_frequency(base_nick, turno)
 
@@ -3208,9 +3230,9 @@ class InlogEditorRotasClient:
                 str(contrato_id or "").lower().strip().replace("_", " ")
             )
             if cfg:
-                m_c = re.search(r"(\d+)\s*$", setor_codigo) or re.search(r"(\d+)", setor_codigo)
-                if m_c:
-                    identif = f"{cfg[0]}{m_c.group(1)}"
+                num_c = _extrair_numero_setor_identif(setor_codigo)
+                if num_c and num_c != "0":
+                    identif = f"{cfg[0]}{num_c}"
 
         candidatos = self.buscar_setores_setoresback(contrato_id, setor_codigo, identif=identif)
         if not candidatos:
