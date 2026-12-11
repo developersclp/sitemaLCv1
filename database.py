@@ -1038,6 +1038,8 @@ def _eh_setor_indevido_jequie(nome: Optional[str]) -> bool:
 def _remover_setores_indevidos_jequie(cur) -> int:
     """Remove os setores SCIN 23 TER E QUI e SCIN 16 apenas do contrato de Jequié."""
     total_afetados = 0
+    p23 = "%SCIN 23%"
+    p16 = "%SCIN 16%"
 
     cur.execute(
         """
@@ -1045,12 +1047,13 @@ def _remover_setores_indevidos_jequie(cur) -> int:
         FROM segmentos_viarios
         WHERE LOWER(contrato_id) = 'jequie'
           AND (
-              UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%'
-              OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'
-              OR UPPER(COALESCE(setores_json, '')) LIKE '%SCIN 23%'
-              OR UPPER(COALESCE(setores_json, '')) LIKE '%SCIN 16%'
+              UPPER(COALESCE(setor, '')) LIKE ?
+              OR UPPER(COALESCE(setor, '')) LIKE ?
+              OR UPPER(COALESCE(setores_json, '')) LIKE ?
+              OR UPPER(COALESCE(setores_json, '')) LIKE ?
           )
-        """
+        """,
+        (p23, p16, p23, p16),
     )
     rows = cur.fetchall()
     ids_deletar = []
@@ -1085,26 +1088,30 @@ def _remover_setores_indevidos_jequie(cur) -> int:
         cur.execute(f"DELETE FROM segmentos_viarios WHERE id IN ({placeholders})", lote)
         total_afetados += max(0, cur.rowcount or 0)
 
-    for tabela, cond in (
+    for tabela, cond, params in (
         (
             "segmentos_viarios_legado",
-            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+            "UPPER(COALESCE(setor, '')) LIKE ? OR UPPER(COALESCE(setor, '')) LIKE ?",
+            (p23, p16),
         ),
         (
             "inlog_setores",
-            "UPPER(COALESCE(descricao, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(descricao, '')) LIKE '%SCIN 16%' "
-            "OR UPPER(COALESCE(apelido, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(apelido, '')) LIKE '%SCIN 16%'",
+            "UPPER(COALESCE(descricao, '')) LIKE ? OR UPPER(COALESCE(descricao, '')) LIKE ? "
+            "OR UPPER(COALESCE(apelido, '')) LIKE ? OR UPPER(COALESCE(apelido, '')) LIKE ?",
+            (p23, p16, p23, p16),
         ),
         (
             "inlog_setores_tempo_real",
-            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+            "UPPER(COALESCE(setor, '')) LIKE ? OR UPPER(COALESCE(setor, '')) LIKE ?",
+            (p23, p16),
         ),
         (
             "inlog_relatorios_diarios",
-            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+            "UPPER(COALESCE(setor, '')) LIKE ? OR UPPER(COALESCE(setor, '')) LIKE ?",
+            (p23, p16),
         ),
     ):
-        cur.execute(f"DELETE FROM {tabela} WHERE LOWER(contrato_id) = 'jequie' AND ({cond})")
+        cur.execute(f"DELETE FROM {tabela} WHERE LOWER(contrato_id) = 'jequie' AND ({cond})", params)
         total_afetados += max(0, cur.rowcount or 0)
 
     if total_afetados > 0:
