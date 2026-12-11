@@ -23,6 +23,7 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from datetime import datetime, date, timedelta
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -897,8 +898,8 @@ def carregar_rota(rota: Dict[str, Any]) -> List[Dict[str, Any]]:
                 raise ValueError
         except (TypeError, ValueError):
             comp = _extensao_coords(coords)
-        classif = str(getattr(row, "classification", "") or "").lower()
-        eh_manual = (classif == "manual")
+        classif = str(getattr(row, "classification", "") or "").strip().lower()
+        eh_manual = ("manual" in classif)
         arestas.append({
             "seq": i + 1,
             "edge_key": _chave_aresta(getattr(row, "u", i), getattr(row, "v", i), getattr(row, "key", 0)),
@@ -928,11 +929,23 @@ def _lock_cidade(contrato_id: str) -> threading.Lock:
 
 
 def _assinatura_fontes(contrato_id: str) -> Tuple[Optional[str], float, float, int]:
-    """Assinatura determinística baseada no tamanho dos arquivos (estável entre deploys Docker)."""
+    """Assinatura determinística baseada no conteúdo (CRC32) das rotas e tamanho da malha.
+    Estável entre deploys Docker e sensível a edições de atributos em .gpkg mesmo sem alterar o tamanho em bytes."""
     malha = arquivo_malha(contrato_id)
     malha_sig = float(os.path.getsize(malha)) if malha and os.path.isfile(malha) else 0.0
     rotas = listar_rotas_cidade(contrato_id)
-    rotas_sig = float(sum(os.path.getsize(r["path"]) for r in rotas if os.path.isfile(r["path"])))
+    crc = 0
+    for r in sorted(rotas, key=lambda item: item.get("path") or ""):
+        p = r.get("path") or ""
+        if os.path.isfile(p):
+            crc = zlib.crc32(os.path.basename(p).encode("utf-8"), crc)
+            with open(p, "rb") as fh:
+                while True:
+                    chunk = fh.read(262144)
+                    if not chunk:
+                        break
+                    crc = zlib.crc32(chunk, crc)
+    rotas_sig = float(crc & 0xFFFFFFFF)
     return malha, malha_sig, rotas_sig, len(rotas)
 
 

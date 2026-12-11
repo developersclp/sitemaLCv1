@@ -2905,7 +2905,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 if (filtroVeiculo !== 'all' && (!p.vehicles || !p.vehicles.includes(filtroVeiculo))) return;
 
                 const len = p.len_m || 0;
-                const ehManualEfetiva = (p.status === 'possible_manual') || (Boolean(p.is_manual) && p.status !== 'not_collected');
+                const ehViaManualGpkg = Boolean(p.is_manual) || String(p.tipo || '').toUpperCase() === 'MANUAL';
+                const ehManualEfetiva = (p.status === 'possible_manual') || (ehViaManualGpkg && (ehPeriodo || p.status !== 'not_collected'));
 
                 if (ehPeriodo) {
                     const dPrev = Math.max(1, Number(p.dias_previstos || 1));
@@ -3035,7 +3036,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 renderer: canvasRenderer,
                 style: function(feat) {
                     const p = feat.properties;
-                    const ehManual = (p.status === 'possible_manual') || (Boolean(p.is_manual) && p.status !== 'not_collected');
+                    const ehViaManualGpkg = Boolean(p.is_manual) || String(p.tipo || '').toUpperCase() === 'MANUAL';
+                    const ehManual = (p.status === 'possible_manual') || (ehViaManualGpkg && (ehPeriodo || p.status !== 'not_collected'));
                     let cor = '#00A859';
                     if (ehPeriodo) {
                         cor = corPorPercentual(Number(p.pct_periodo ?? 0), ehManual);
@@ -3050,21 +3052,24 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 },
                 onEachFeature: function(feat, layer) {
                     const p = feat.properties;
+                    const ehViaManualGpkg = Boolean(p.is_manual) || String(p.tipo || '').toUpperCase() === 'MANUAL';
                     const prioTxt = p.is_priority ? ' · 🌟 Prioritária' : '';
+                    const manTxt = ehViaManualGpkg ? ' · 🚶 Manual' : '';
                     const perTxt = ehPeriodo ? `<br/>Cobertura: <b>${Number(p.pct_periodo ?? 0).toFixed(1)}%</b> (${p.dias_coletados || 0}/${p.dias_previstos || 0} dias)` : '';
                     const veicTxt = (p.vehicles && p.vehicles.length) ? `<br/>Veículos: ${escapeHtml(p.vehicles.join(', '))}` : '';
-                    layer.bindTooltip(`<b>${escapeHtml(p.street_name)}</b> · ${escapeHtml(p.sector)}${prioTxt}${perTxt}${veicTxt}`, { sticky: true });
+                    layer.bindTooltip(`<b>${escapeHtml(p.street_name)}</b> · ${escapeHtml(p.sector)}${manTxt}${prioTxt}${perTxt}${veicTxt}`, { sticky: true });
 
                     layer.on('click', function(e) {
                         const stMap = {
                             'collected': 'Coletada',
-                            'not_collected': 'Não Coletada (Omissão)',
-                            'possible_manual': 'Coleta Manual',
+                            'not_collected': ehViaManualGpkg ? 'Não Coletada (Coleta Manual)' : 'Não Coletada (Omissão)',
+                            'possible_manual': 'Coleta Manual (Concluída)',
                             'possible_gps_gap': 'Possível Falha GPS'
                         };
                         const sitTxt = ehPeriodo
                             ? `${Number(p.pct_periodo ?? 0).toFixed(1)}% (${p.dias_coletados || 0}/${p.dias_previstos || 0} dias previstos)`
                             : (stMap[p.status] || p.status);
+                        const tipoExib = ehViaManualGpkg ? 'MANUAL (Coleta Manual)' : (p.tipo || 'COLETA');
                         const popHtml = `
                             <div style="font-size:12px; min-width:200px; line-height:1.45;">
                                 <div style="font-weight:800; color:#0F172A; border-bottom:1px solid #E2E8F0; padding-bottom:4px; margin-bottom:4px;">
@@ -3072,7 +3077,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                                 </div>
                                 <div><b>Setor:</b> ${escapeHtml(p.sector)} | <b>Extensão:</b> ${Number(p.len_m||0).toFixed(1)} m</div>
                                 <div><b>Situação:</b> ${escapeHtml(sitTxt)}</div>
-                                <div><b>Tipo:</b> ${escapeHtml(p.tipo || 'COLETA')}${p.is_priority ? ' · 🌟 Prioritária' : ''}</div>
+                                <div><b>Tipo:</b> ${escapeHtml(tipoExib)}${p.is_priority ? ' · 🌟 Prioritária' : ''}</div>
                                 <div><b>Veículos Inlog:</b> ${p.vehicles && p.vehicles.length ? escapeHtml(p.vehicles.join(', ')) : 'Nenhum no período'}</div>
                             </div>
                         `;

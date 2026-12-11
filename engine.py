@@ -359,6 +359,144 @@ class HeatmapEngine:
 
         return matched, placas
 
+    @staticmethod
+    def _extrair_nos_edge_key(edge_key: Any) -> Tuple[str, ...]:
+        """Extrai os nós topológicos (u, v) de uma edge_key no formato 'u-v-k' ou 'u:v:k'."""
+        ek = str(edge_key or "").strip()
+        if not ek:
+            return ()
+        sep = "-" if "-" in ek else (":" if ":" in ek else "")
+        if not sep:
+            return ()
+        parts = ek.split(sep)
+        if len(parts) >= 2 and parts[0] and parts[1]:
+            return (parts[0], parts[1])
+        return ()
+
+    @classmethod
+    def propagar_vias_manuais_conectadas(
+        cls,
+        manual_itens: List[Dict[str, Any]],
+        nos_coletados: Dict[str, Set[str]],
+        ponto_coletado_grid: Dict[Tuple[int, int], List[Tuple[float, float, str]]],
+        tol_normal_m: float = 35.0,
+        tol_manual_m: float = 20.0,
+    ) -> Dict[Any, Set[str]]:
+        """
+        Regra Locar de Coleta Manual por Conexão Completa (BFS):
+        1. Uma via MANUAL é marcada como concluída (semente) se:
+           - já teve proximidade GPS (<= 50m), OU
+           - compartilha nó topológico (u/v) com uma via normal de coleta concluída, OU
+           - possui ponto amostral a <= `tol_normal_m` (35m) de uma via normal de coleta concluída.
+        2. Propaga transitivamente (BFS) para TODOS os trechos/ramais MANUAIS conectados
+           à via manual concluída (por nó topológico u/v OU por proximidade <= `tol_manual_m`
+           entre pontas/amostras, cobrindo sequências de segmentos e entroncamentos em T).
+        Retorna dict {idx -> set(placas)} apenas para as vias manuais concluídas.
+        """
+        if not manual_itens:
+            return {}
+
+        n_man = len(manual_itens)
+        tol_norm_sq = tol_normal_m * tol_normal_m
+        tol_man_sq = tol_manual_m * tol_manual_m
+
+        # 1. Identifica sementes concluídas (GPS direto ou conexão direta com rua normal concluída)
+        concluidas_i: Dict[int, Set[str]] = {}
+        fila: List[int] = []
+        nos_por_man: List[Tuple[str, ...]] = []
+
+        for i, m in enumerate(manual_itens):
+            nos_m = cls._extrair_nos_edge_key(m.get("edge_key"))
+            nos_por_man.append(nos_m)
+            placas_m: Set[str] = set(m.get("placas") or set())
+            seed = bool(m.get("seed_concluida"))
+
+            if not seed and nos_m and nos_coletados:
+                for no in nos_m:
+                    pls = nos_coletados.get(no)
+                    if pls is not None:
+                        seed = True
+                        placas_m.update(pls)
+
+            if not seed and ponto_coletado_grid:
+                amostras = m.get("amostras") or []
+                for x, y in amostras:
+                    cx0 = int(math.floor(x / 50.0))
+                    cy0 = int(math.floor(y / 50.0))
+                    achou = False
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for px, py, p_placa in ponto_coletado_grid.get((cx0 + dx, cy0 + dy), ()):
+                                if (x - px) ** 2 + (y - py) ** 2 <= tol_norm_sq:
+                                    achou = True
+                                    if p_placa:
+                                        placas_m.add(p_placa)
+                                    break
+                            if achou:
+                                break
+                        if achou:
+                            break
+                    if achou:
+                        seed = True
+                        break
+
+            if seed:
+                concluidas_i[i] = placas_m
+                fila.append(i)
+
+        if not fila:
+            return {}
+
+        # 2. Monta grafo de conectividade entre todas as vias MANUAIS (nó u/v + proximidade espacial <= 20m)
+        adj: List[Set[int]] = [set() for _ in range(n_man)]
+        no_para_man: Dict[str, List[int]] = {}
+        man_grid: Dict[Tuple[int, int], List[Tuple[float, float, int]]] = {}
+        cell_m = 25.0
+
+        for i, m in enumerate(manual_itens):
+            for no in nos_por_man[i]:
+                no_para_man.setdefault(no, []).append(i)
+            for sx, sy in (m.get("amostras") or ()):
+                gx = int(math.floor(sx / cell_m))
+                gy = int(math.floor(sy / cell_m))
+                man_grid.setdefault((gx, gy), []).append((sx, sy, i))
+
+        for idxs in no_para_man.values():
+            if len(idxs) > 1:
+                for a in idxs:
+                    for b in idxs:
+                        if a != b:
+                            adj[a].add(b)
+
+        for i, m in enumerate(manual_itens):
+            amostras = m.get("amostras") or []
+            if not amostras:
+                continue
+            pontas = (amostras[0], amostras[-1]) if len(amostras) > 1 else (amostras[0],)
+            for ex, ey in pontas:
+                gx0 = int(math.floor(ex / cell_m))
+                gy0 = int(math.floor(ey / cell_m))
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for ox, oy, j in man_grid.get((gx0 + dx, gy0 + dy), ()):
+                            if j != i and j not in adj[i]:
+                                if (ex - ox) ** 2 + (ey - oy) ** 2 <= tol_man_sq:
+                                    adj[i].add(j)
+                                    adj[j].add(i)
+
+        # 3. Propagação BFS: toda a rua manual (e ramais manuais conectados) é marcada como concluída
+        head = 0
+        while head < len(fila):
+            cur_i = fila[head]
+            head += 1
+            placas_cur = concluidas_i[cur_i]
+            for viz_i in adj[cur_i]:
+                if viz_i not in concluidas_i:
+                    concluidas_i[viz_i] = set(placas_cur)
+                    fila.append(viz_i)
+
+        return {manual_itens[i]["idx"]: pls for i, pls in concluidas_i.items()}
+
     def processar_ou_obter_auditoria(
         self,
         contrato_id: str,
@@ -545,6 +683,8 @@ class HeatmapEngine:
         info_segmentos = []
         seg_coletados_ids = set()
         ponto_coletado_grid: Dict[Tuple[int, int], List[Tuple[float, float, str]]] = {}
+        nos_coletados: Dict[str, Set[str]] = {}
+        manual_itens_bfs: List[Dict[str, Any]] = []
         buffer_m = regras["buffer_m"]
 
         for seg in segmentos:
@@ -568,14 +708,29 @@ class HeatmapEngine:
 
             eh_via_manual = bool(seg.get("is_manual") if isinstance(seg, dict) else seg["is_manual"]) or (str((seg.get("tipo") if isinstance(seg, dict) else seg["tipo"]) or "").upper() == "MANUAL")
             coberta_por_passagem = (n_amostras <= 4 and matched_pass >= 1) or (ratio >= 0.30 and matched_pass >= 1)
+            edge_key_seg = (seg.get("edge_key") if isinstance(seg, dict) else seg["edge_key"]) or ""
 
             if coberta_por_passagem and not eh_via_manual:
                 seg_coletados_ids.add(seg["id"])
-                # Indexa pontos de vias coletadas para avaliar adjacência/conexão topológica com vias manuais
+                p0 = list(placas_pass)[0] if placas_pass else ""
+                # Indexa nós topológicos (u, v) e pontos de vias normais concluídas para propagação de vias manuais
+                for no in self._extrair_nos_edge_key(edge_key_seg):
+                    nos_coletados.setdefault(no, set()).update(placas_pass)
                 for x, y in amostras:
                     cx = int(math.floor(x / 50.0))
                     cy = int(math.floor(y / 50.0))
-                    ponto_coletado_grid.setdefault((cx, cy), []).append((x, y, list(placas_pass)[0] if placas_pass else ""))
+                    ponto_coletado_grid.setdefault((cx, cy), []).append((x, y, p0))
+
+            if eh_via_manual:
+                matched_man_pass, placas_man_pass = self._consultar_grade(amostras, pass_grid, 50.0)
+                matched_man_dwell, placas_man_dwell = self._consultar_grade(amostras, dwell_grid, 50.0)
+                manual_itens_bfs.append({
+                    "idx": int(seg["id"]),
+                    "edge_key": edge_key_seg,
+                    "amostras": amostras,
+                    "seed_concluida": bool(matched_man_pass >= 1 or matched_man_dwell >= 1),
+                    "placas": set(placas_man_pass | placas_man_dwell),
+                })
 
             info_segmentos.append({
                 "seg": seg,
@@ -589,6 +744,11 @@ class HeatmapEngine:
                 "eh_via_manual": eh_via_manual,
                 "coberta_por_passagem": coberta_por_passagem,
             })
+
+        # Passo 5.2: Propagação completa (BFS) de ruas MANUAIS conectadas a vias de coleta concluídas
+        manuais_concluidas = self.propagar_vias_manuais_conectadas(
+            manual_itens_bfs, nos_coletados, ponto_coletado_grid
+        )
 
         total_m = 0.0
         coletado_m = 0.0
@@ -606,41 +766,15 @@ class HeatmapEngine:
             ratio = item["ratio"]
             eh_via_manual = item["eh_via_manual"]
             coberta_por_passagem = item["coberta_por_passagem"]
+            seg_id_int = int(seg["id"])
 
             total_m += ext
 
             if eh_via_manual:
-                # Regra Inlog / Locar de Coleta Manual:
-                # 1. Veículo passou ou parou dentro de raio de esquina/proximidade (50m)
-                # 2. OU via conectada/adjacente foi coletada (caminhão recolheu a pé a partir da esquina conectada)
-                matched_man_pass, placas_man_pass = self._consultar_grade(amostras, pass_grid, 50.0)
-                matched_man_dwell, placas_man_dwell = self._consultar_grade(amostras, dwell_grid, 50.0)
-
-                conectada_a_via_coletada = False
-                placas_adj: Set[str] = set()
-                if not (matched_man_pass >= 1 or matched_man_dwell >= 1):
-                    # Checa proximidade direta das pontas/amostras com vias conectadas já coletadas (até 35m)
-                    for x, y in amostras:
-                        cx0 = int(math.floor(x / 50.0))
-                        cy0 = int(math.floor(y / 50.0))
-                        for dx in (-1, 0, 1):
-                            for dy in (-1, 0, 1):
-                                for px, py, p_placa in ponto_coletado_grid.get((cx0 + dx, cy0 + dy), []):
-                                    if math.hypot(x - px, y - py) <= 35.0:
-                                        conectada_a_via_coletada = True
-                                        if p_placa:
-                                            placas_adj.add(p_placa)
-                                        break
-                                if conectada_a_via_coletada:
-                                    break
-                            if conectada_a_via_coletada:
-                                break
-                        if conectada_a_via_coletada:
-                            break
-
-                if matched_man_pass >= 1 or matched_man_dwell >= 1 or conectada_a_via_coletada:
+                # Via listada como MANUAL no GPKG SEMPRE permanece como MANUAL (possible_manual quando concluída)
+                if seg_id_int in manuais_concluidas:
                     st = "possible_manual"
-                    p_resp = sorted(placas_man_pass | placas_man_dwell | placas_adj)
+                    p_resp = sorted(p for p in manuais_concluidas[seg_id_int] if p)
                     coletado_m += ext
                 else:
                     matched_gap, placas_gap = self._consultar_grade(amostras, gap_grid, 35.0)

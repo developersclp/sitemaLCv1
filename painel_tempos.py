@@ -523,6 +523,7 @@ def _indexar_setores_xy(
         seg_idx = len(segs_ativos)
         segs_ativos.append({
             "id": seg["id"],
+            "edge_key": seg.get("edge_key") or "",
             "setores": ativos,
             "extensao_m": float(seg.get("extensao_m") or 0.0),
             "is_manual": bool(seg.get("is_manual")) or str(seg.get("tipo") or "").upper() == "MANUAL",
@@ -710,6 +711,8 @@ def _classificar_segmentos_cobertura(
     buffer_m = regras["buffer_m"]
 
     ponto_coletado_grid: Dict[Tuple[int, int], List[Tuple[float, float, str]]] = {}
+    nos_coletados: Dict[str, Set[str]] = {}
+    manual_itens_bfs: List[Dict[str, Any]] = []
     pre_info: List[Dict[str, Any]] = []
     for seg in segs_ativos:
         amostras = seg["amostras"]
@@ -722,8 +725,21 @@ def _classificar_segmentos_cobertura(
         placas_efetivas = placas_col if (matched_col >= 1 and placas_col) else placas_pass
         if cob_pass and not eh_man:
             p0 = list(placas_efetivas)[0] if placas_efetivas else ""
+            for no in engine._extrair_nos_edge_key(seg.get("edge_key")):
+                nos_coletados.setdefault(no, set()).update(placas_efetivas)
             for sx, sy in amostras:
                 ponto_coletado_grid.setdefault((int(math.floor(sx / 50.0)), int(math.floor(sy / 50.0))), []).append((sx, sy, p0))
+        if eh_man:
+            mp, pmp = engine._consultar_grade(amostras, pass_grid, 50.0)
+            _, pmp_col = engine._consultar_grade(amostras, col_pass_grid, 50.0)
+            md, pmd = engine._consultar_grade(amostras, dwell_grid, 50.0)
+            manual_itens_bfs.append({
+                "idx": seg["id"],
+                "edge_key": seg.get("edge_key") or "",
+                "amostras": amostras,
+                "seed_concluida": bool(mp >= 1 or md >= 1),
+                "placas": set((pmp_col if pmp_col else pmp) | pmd),
+            })
         pre_info.append({
             "seg": seg,
             "amostras": amostras,
@@ -734,6 +750,10 @@ def _classificar_segmentos_cobertura(
             "eh_man": eh_man,
             "cob_pass": cob_pass,
         })
+
+    manuais_concluidas = engine.propagar_vias_manuais_conectadas(
+        manual_itens_bfs, nos_coletados, ponto_coletado_grid
+    )
 
     segs_por_setor: Dict[str, List[Tuple[Any, float, str, List[str], List[str]]]] = defaultdict(list)
     for item in pre_info:
@@ -746,32 +766,10 @@ def _classificar_segmentos_cobertura(
         placas_col = item["placas_col"]
         ratio = item["ratio"]
         if item["eh_man"]:
-            mp, pmp = engine._consultar_grade(amostras, pass_grid, 50.0)
-            _, pmp_col = engine._consultar_grade(amostras, col_pass_grid, 50.0)
-            md, pmd = engine._consultar_grade(amostras, dwell_grid, 50.0)
-            adj = False
-            padj: Set[str] = set()
-            if not (mp >= 1 or md >= 1):
-                for x, y in amostras:
-                    cx0, cy0 = int(math.floor(x / 50.0)), int(math.floor(y / 50.0))
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
-                            for px, py, pp in ponto_coletado_grid.get((cx0 + dx, cy0 + dy), []):
-                                if math.hypot(x - px, y - py) <= 35.0:
-                                    adj = True
-                                    if pp:
-                                        padj.add(pp)
-                                    break
-                            if adj:
-                                break
-                        if adj:
-                            break
-                    if adj:
-                        break
-            if mp >= 1 or md >= 1 or adj:
+            if seg_id in manuais_concluidas:
                 st = "possible_manual"
-                p_resp = sorted(pmp | pmd | padj)
-                p_col_resp = sorted((pmp_col if pmp_col else pmp) | pmd | padj)
+                p_resp = sorted(p for p in manuais_concluidas[seg_id] if p)
+                p_col_resp = list(p_resp)
             else:
                 mg, pg = engine._consultar_grade(amostras, gap_grid, 35.0)
                 st = "possible_gps_gap" if mg >= 1 else "not_collected"
