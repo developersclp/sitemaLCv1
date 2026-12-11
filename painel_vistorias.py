@@ -1309,10 +1309,11 @@ def _coletar_saidas_frota_complementar_dia(
     ref_coords: Tuple[float, float],
     garagens_cid: List[Dict[str, Any]],
     forcar_inlog: bool = False,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], Set[str]]:
     """
-    Detecta saídas reais de veículos da cidade que não fazem parte da malha domiciliar do painel_tempos
-    (ex.: Caçambas, Poliguindastes, Roll-On, Tanque Pipa, Carrocerias, Varredeiras, Apoio).
+    Detecta saídas reais de toda a frota da cidade diretamente via GPS + cache de RD em banco
+    (zero GPKG pesado, zero espera bloqueante em /api/RelatorioDiario, com timeout seguro).
     Retorna (lista_de_eventos_de_saida, conjunto_de_placas_com_gps_retidas_na_garagem).
     """
     inlog_svc = getattr(engine, "inlog", None)
@@ -1335,16 +1336,29 @@ def _coletar_saidas_frota_complementar_dia(
     except Exception:
         pass
 
+    # Lê Relatório Diário SOMENTE do cache local do banco (nunca trava 60s+ na API /api/RelatorioDiario)
     try:
-        for item in (inlog_svc.get_relatorio_diario(d_t, contrato_id=cid_t, force_refresh=False) or []):
-            pl = formatar_placa_hifen(item.get("placa") or item.get("veiculo"))
+        conn_rd = db.get_connection()
+        try:
+            rows_rd = conn_rd.execute(
+                "SELECT placa, setor, operacao, grupo_controle, macros_json FROM inlog_relatorios_diarios WHERE contrato_id = ? AND data_iso = ?",
+                (cid_t, d_t),
+            ).fetchall()
+        finally:
+            conn_rd.close()
+        for item in rows_rd:
+            pl = formatar_placa_hifen(item["placa"])
             if not pl:
                 continue
             placas_cand.add(pl)
-            op_s = str(item.get("setor") or item.get("operacao") or item.get("grupoControle") or "").strip()
+            op_s = str(item["setor"] or item["operacao"] or item["grupo_controle"] or "").strip()
             if op_s and pl not in rd_operacao_map:
                 rd_operacao_map[pl] = op_s
-            for mc in (item.get("macros") or []):
+            try:
+                macros = json.loads(item["macros_json"] or "[]")
+            except Exception:
+                macros = []
+            for mc in macros:
                 desc_m = _norm_ascii(mc.get("descricao") or mc.get("macro") or "").upper()
                 if "SAIDA" in desc_m and "GARAGEM" in desc_m:
                     dt_m = _parse_dt_str(str(mc.get("dataHora") or "").replace("T", " ")[:19])
@@ -1362,17 +1376,36 @@ def _coletar_saidas_frota_complementar_dia(
     ref_lat, ref_lon = ref_coords
     gps_map: Dict[str, List[Dict[str, Any]]] = {}
 
-    with ThreadPoolExecutor(max_workers=min(5, len(faltantes))) as pool:
+    if progress_cb:
+        progress_cb(0, len(faltantes))
+
+    pool = ThreadPoolExecutor(max_workers=min(8, len(faltantes)))
+    try:
         futs = {
             pool.submit(inlog_svc.get_historico_gps_janela_operacional, pl, d_t, cid_t, forcar_inlog): pl
             for pl in faltantes
         }
-        for fut in as_completed(futs):
-            pl = futs[fut]
-            try:
-                gps_map[pl] = fut.result() or []
-            except Exception:
-                gps_map[pl] = []
+        done_cnt = 0
+        try:
+            for fut in as_completed(futs, timeout=55.0):
+                pl = futs[fut]
+                done_cnt += 1
+                try:
+                    gps_map[pl] = fut.result(timeout=1.0) or []
+                except Exception:
+                    gps_map[pl] = []
+                if progress_cb and (done_cnt % 3 == 0 or done_cnt == len(faltantes)):
+                    progress_cb(done_cnt, len(faltantes))
+        except Exception:
+            # Timeout global de 55s atingido: aproveita todas as placas já concluídas sem travar o painel
+            for fut, pl in futs.items():
+                if pl not in gps_map and fut.done():
+                    try:
+                        gps_map[pl] = fut.result(timeout=0.1) or []
+                    except Exception:
+                        gps_map[pl] = []
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     evs_out: List[Dict[str, Any]] = []
     retidas_garagem: Set[str] = set()
@@ -1694,34 +1727,55 @@ def analisar_painel_vistorias(
         total_passos = max(1, len(tarefas))
         concluidos = 0
 
-        def _buscar_dia_contrato(cid_t: str, d_t: str) -> Tuple[str, str, List[Dict[str, Any]], Set[str], Optional[str]]:
+        def _buscar_dia_contrato(cid_t: str, d_t: str, emit_detalhe: bool = False) -> Tuple[str, str, List[Dict[str, Any]], Set[str], Optional[str]]:
             evs: List[Dict[str, Any]] = []
             placas_pt: Set[str] = set()
             try:
-                res_pt = painel_tempos.calcular_painel_dia_cidade(
-                    engine=engine,
-                    contrato_id=cid_t,
-                    data_iso=d_t,
-                    force_refresh=forcar_inlog,
-                )
                 c_fils = CONTRATOS_MAP.get(cid_t, {}).get("filiais") or [""]
                 fil_pad = esc_info["filial_unica"] or c_fils[0]
-                for cam in (res_pt.get("caminhoes") or []):
-                    pl_c = formatar_placa_hifen(cam.get("placa"))
-                    if pl_c:
-                        placas_pt.add(pl_c)
-                    for ev in _extrair_saidas_caminhao_painel(cam, d_t):
-                        if esc_info["filial_unica"] and esc_info["contrato_unico"] in ("caruaru", "olinda") and placas_subfilial:
-                            if ev["placa"] not in placas_subfilial:
-                                continue
-                        if not ev.get("tipo_veiculo") or ev["tipo_veiculo"] == "Coletor":
-                            ev["tipo_veiculo"] = veiculos_tipo_map.get(ev["placa"], ev.get("tipo_veiculo") or "Compactador")
-                        ev["contrato_id"] = cid_t
-                        ev["data_iso"] = d_t
-                        ev["filial_codigo"] = fil_pad
-                        evs.append(ev)
+                inlog_real = getattr(engine, "inlog", None)
 
-                # Complementa com os demais veículos da frota da cidade (Caçambas, Poliguindastes, Roll-On, Pipa, Apoio)
+                # 1. Usa cache rápido do painel_tempos (5ms) se já existir; evita disparar GPKG/RD pesado (>2 min)
+                res_pt = None
+                if inlog_real is None:
+                    res_pt = painel_tempos.calcular_painel_dia_cidade(
+                        engine=engine,
+                        contrato_id=cid_t,
+                        data_iso=d_t,
+                        force_refresh=forcar_inlog,
+                    )
+                else:
+                    if emit_detalhe:
+                        _emit(14.0, f"Verificando saídas de {cid_t.upper()} ({d_t})...")
+                    try:
+                        ck = f"{cid_t}:{d_t}:{painel_tempos.VERSAO_CACHE_TEMPOS}"
+                        hoje_s = datetime.now().strftime("%Y-%m-%d")
+                        res_pt = painel_tempos._ler_cache_dia(ck, d_t < hoje_s, False)
+                    except Exception:
+                        res_pt = None
+
+                if res_pt:
+                    for cam in (res_pt.get("caminhoes") or []):
+                        pl_c = formatar_placa_hifen(cam.get("placa"))
+                        if pl_c:
+                            placas_pt.add(pl_c)
+                        for ev in _extrair_saidas_caminhao_painel(cam, d_t):
+                            if esc_info["filial_unica"] and esc_info["contrato_unico"] in ("caruaru", "olinda") and placas_subfilial:
+                                if ev["placa"] not in placas_subfilial:
+                                    continue
+                            if not ev.get("tipo_veiculo") or ev["tipo_veiculo"] == "Coletor":
+                                ev["tipo_veiculo"] = veiculos_tipo_map.get(ev["placa"], ev.get("tipo_veiculo") or "Compactador")
+                            ev["contrato_id"] = cid_t
+                            ev["data_iso"] = d_t
+                            ev["filial_codigo"] = fil_pad
+                            evs.append(ev)
+
+                # 2. Motor direto Zero-GPKG para toda a frota da cidade (Compactadores, Caçambas, Poliguindastes, Baú, Apoio)
+                def _on_gps_prog(done_i: int, tot_i: int) -> None:
+                    if emit_detalhe and tot_i > 0:
+                        pct_g = 20.0 + (done_i / tot_i) * 60.0
+                        _emit(pct_g, f"Lendo GPS da frota de {cid_t.upper()} ({d_t}): {done_i}/{tot_i} veículos...")
+
                 evs_comp, retidas_set = _coletar_saidas_frota_complementar_dia(
                     engine=engine,
                     cid_t=cid_t,
@@ -1733,6 +1787,7 @@ def analisar_painel_vistorias(
                     ref_coords=coords_contratos_db.get(cid_t, (0.0, 0.0)),
                     garagens_cid=garagens_contratos_db.get(cid_t, []),
                     forcar_inlog=forcar_inlog,
+                    progress_cb=_on_gps_prog,
                 )
                 for ev in evs_comp:
                     if esc_info["filial_unica"] and esc_info["contrato_unico"] in ("caruaru", "olinda") and placas_subfilial:
@@ -1748,8 +1803,8 @@ def analisar_painel_vistorias(
                 return cid_t, d_t, [], set(), f"Saídas {cid_t}/{d_t}: {exc_pt}"
 
         if len(tarefas) == 1:
-            c_t, d_t, evs_t, ret_t, err_t = _buscar_dia_contrato(tarefas[0][0], tarefas[0][1])
-            _emit(45.0, f"Cruzando saídas de veículos: {c_t.upper()} ({d_t})...")
+            _emit(12.0, f"Consultando frota e GPS de {tarefas[0][0].upper()} ({tarefas[0][1]})...")
+            c_t, d_t, evs_t, ret_t, err_t = _buscar_dia_contrato(tarefas[0][0], tarefas[0][1], emit_detalhe=True)
             for pl_r in ret_t:
                 placas_retidas_por_dia_cid.add((c_t, d_t, pl_r))
             if err_t:
@@ -1757,12 +1812,13 @@ def analisar_painel_vistorias(
             elif evs_t:
                 saidas_por_dia_cid[(c_t, d_t)].extend(evs_t)
         else:
+            _emit(12.0, f"Consultando saídas da frota ({len(tarefas)} cidade/dia)...")
             with ThreadPoolExecutor(max_workers=min(3, len(tarefas))) as pool:
-                futs = {pool.submit(_buscar_dia_contrato, c_t, d_t): (c_t, d_t) for c_t, d_t in tarefas}
+                futs = {pool.submit(_buscar_dia_contrato, c_t, d_t, False): (c_t, d_t) for c_t, d_t in tarefas}
                 for fut in as_completed(futs):
                     concluidos += 1
                     c_t, d_t, evs_t, ret_t, err_t = fut.result()
-                    _emit(15.0 + (concluidos / total_passos) * 65.0, f"Cruzando saídas: {c_t.upper()} ({d_t})...")
+                    _emit(15.0 + (concluidos / total_passos) * 65.0, f"Saídas concluídas: {c_t.upper()} ({d_t}) [{concluidos}/{total_passos}]")
                     for pl_r in ret_t:
                         placas_retidas_por_dia_cid.add((c_t, d_t, pl_r))
                     if err_t:

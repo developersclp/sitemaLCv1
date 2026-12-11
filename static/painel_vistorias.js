@@ -426,19 +426,41 @@
         }
     }
 
+    function aplicarPeriodoNaTela(dataIni, dataFim) {
+        var ini = (dataIni || '').trim();
+        var fim = (dataFim || '').trim();
+        if (!ini && !fim) return;
+        if (ini && fim && ini !== fim) {
+            state.modo = 'periodo';
+            $('pvDataIni').value = ini;
+            $('pvDataFim').value = fim;
+        } else {
+            var unica = ini || fim;
+            state.modo = 'dia';
+            state.dataRef = unica;
+            $('pvDataRef').value = unica;
+        }
+        document.querySelectorAll('.pv-mode-pill').forEach(function (b) {
+            b.classList.toggle('active', b.getAttribute('data-modo') === state.modo);
+        });
+        atualizarVisibilidadeDatas();
+    }
+
     async function iniciarSyncGiros() {
         var btn = $('pvBtnRunSync');
         btn.disabled = true;
         $('pvSyncMsg').innerHTML = '<span style="color:#1D4ED8; font-weight:700;">⏳ Conectando ao GirosPlus...</span>';
         try {
             var escSync = $('pvSyncEscopo').value;
+            var sIni = $('pvSyncIni').value;
+            var sFim = $('pvSyncFim').value;
             var resp = await fetch('/api/vistorias/sincronizar-giros', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     escopo: escSync,
-                    data_ini: $('pvSyncIni').value,
-                    data_fim: $('pvSyncFim').value,
+                    data_ini: sIni,
+                    data_fim: sFim,
                     username: $('pvSyncUser').value,
                     password: $('pvSyncPass').value,
                     incluir_agendamentos: $('pvSyncAgend').checked
@@ -452,8 +474,15 @@
             var mySeq = ++state.reqSeq;
             acompanharJob(res.job_id, mySeq, async function (job) {
                 var r = job.resultado || {};
+                aplicarPeriodoNaTela(sIni, sFim);
                 await carregarCatalogo();
-                toast('GirosPlus lido: ' + (r.qtd_lidos || 0) + ' vistorias');
+                var lidos = r.qtd_lidos || 0;
+                var novos = r.qtd_novos || 0;
+                if (lidos === 0) {
+                    toast('GirosPlus: 0 vistorias encontradas neste período (' + sIni + ' a ' + sFim + ')');
+                } else {
+                    toast('GirosPlus lido: ' + lidos + ' vistorias (' + novos + ' novas)');
+                }
                 executarAnalise(false);
             });
         } catch (err) {
