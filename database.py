@@ -1001,6 +1001,25 @@ def init_db():
                     "INSERT INTO engine_meta (chave, valor) VALUES ('fix_janela_setor_sessao_v1', ?) ON CONFLICT (chave) DO NOTHING",
                     (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
                 )
+
+            # Migração única para remover setores adicionados indevidamente em Jequié (SCIN 23 TER E QUI e SCIN 16)
+            cur.execute("SELECT valor FROM engine_meta WHERE chave = 'delete_jequie_scin23_scin16_v1'")
+            if cur.fetchone() is None:
+                removidos = _remover_setores_indevidos_jequie(cur)
+                if removidos > 0:
+                    cur.execute(
+                        "DELETE FROM auditoria_detalhes WHERE auditoria_id IN (SELECT id FROM auditorias WHERE LOWER(contrato_id) = 'jequie')"
+                    )
+                    cur.execute("DELETE FROM auditorias WHERE LOWER(contrato_id) = 'jequie'")
+                    cur.execute("DELETE FROM painel_tempos_dia_cache WHERE LOWER(contrato_id) = 'jequie'")
+                    cur.execute(
+                        "DELETE FROM auditorias_periodo_cache WHERE LOWER(chave) LIKE ?",
+                        ("%jequie%",),
+                    )
+                cur.execute(
+                    "INSERT INTO engine_meta (chave, valor) VALUES ('delete_jequie_scin23_scin16_v1', ?) ON CONFLICT (chave) DO NOTHING",
+                    (datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),),
+                )
     finally:
         conn.close()
 
@@ -1008,6 +1027,89 @@ def init_db():
         liberar_espaco_emergencia_db(agressivo=False)
     except Exception:
         pass
+
+
+def _eh_setor_indevido_jequie(nome: Optional[str]) -> bool:
+    """Retorna True se o nome de setor corresponder a SCIN 23 (TER E QUI) ou SCIN 16."""
+    texto = (nome or "").upper()
+    return "SCIN 23" in texto or "SCIN 16" in texto
+
+
+def _remover_setores_indevidos_jequie(cur) -> int:
+    """Remove os setores SCIN 23 TER E QUI e SCIN 16 apenas do contrato de Jequié."""
+    total_afetados = 0
+
+    cur.execute(
+        """
+        SELECT id, setor, setores_json
+        FROM segmentos_viarios
+        WHERE LOWER(contrato_id) = 'jequie'
+          AND (
+              UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%'
+              OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'
+              OR UPPER(COALESCE(setores_json, '')) LIKE '%SCIN 23%'
+              OR UPPER(COALESCE(setores_json, '')) LIKE '%SCIN 16%'
+          )
+        """
+    )
+    rows = cur.fetchall()
+    ids_deletar = []
+    for row in rows:
+        seg_id = row["id"]
+        setor_atual = row["setor"]
+        raw_json = row["setores_json"]
+
+        restantes = []
+        if raw_json:
+            try:
+                lista = json.loads(raw_json)
+                if isinstance(lista, list):
+                    restantes = [s for s in lista if not _eh_setor_indevido_jequie(str(s))]
+            except Exception:
+                restantes = []
+
+        if not restantes and (_eh_setor_indevido_jequie(setor_atual) or raw_json):
+            ids_deletar.append(seg_id)
+        else:
+            novo_setor = restantes[0] if _eh_setor_indevido_jequie(setor_atual) and restantes else setor_atual
+            cur.execute(
+                "UPDATE segmentos_viarios SET setor = ?, setores_json = ? WHERE id = ?",
+                (novo_setor, json.dumps(restantes, ensure_ascii=False), seg_id),
+            )
+            total_afetados += max(0, cur.rowcount or 0)
+
+    for i in range(0, len(ids_deletar), 500):
+        lote = ids_deletar[i : i + 500]
+        placeholders = ",".join("?" for _ in lote)
+        cur.execute(f"DELETE FROM auditoria_detalhes WHERE segmento_id IN ({placeholders})", lote)
+        cur.execute(f"DELETE FROM segmentos_viarios WHERE id IN ({placeholders})", lote)
+        total_afetados += max(0, cur.rowcount or 0)
+
+    for tabela, cond in (
+        (
+            "segmentos_viarios_legado",
+            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+        ),
+        (
+            "inlog_setores",
+            "UPPER(COALESCE(descricao, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(descricao, '')) LIKE '%SCIN 16%' "
+            "OR UPPER(COALESCE(apelido, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(apelido, '')) LIKE '%SCIN 16%'",
+        ),
+        (
+            "inlog_setores_tempo_real",
+            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+        ),
+        (
+            "inlog_relatorios_diarios",
+            "UPPER(COALESCE(setor, '')) LIKE '%SCIN 23%' OR UPPER(COALESCE(setor, '')) LIKE '%SCIN 16%'",
+        ),
+    ):
+        cur.execute(f"DELETE FROM {tabela} WHERE LOWER(contrato_id) = 'jequie' AND ({cond})")
+        total_afetados += max(0, cur.rowcount or 0)
+
+    if total_afetados > 0:
+        print(f"[DB] Migração Jequié: {total_afetados} registro(s) de SCIN 23 / SCIN 16 removidos/atualizados.")
+    return total_afetados
 
 
 def calcular_extensao_coords(coordinates: List[List[float]]) -> float:
