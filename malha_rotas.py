@@ -552,6 +552,14 @@ def setor_visivel_na_data(
         return dia_sigla in info["dias_semana"]
 
     if regra in ("INTERVALO", "DIAS_FIXOS", "PADRAO_DOMINGO", "PADRAO_PAR", "PADRAO_IMPAR"):
+        # Exceção operacional pontual: em Cuiabá no domingo 13/12/2026 os setores pares (SCP*)
+        # operaram para compensação de coleta.
+        if (
+            regra == "PADRAO_PAR"
+            and dt.strftime("%Y-%m-%d") == "2026-12-13"
+            and normalizar_ascii(contrato_id or "") == "CUIABA"
+        ):
+            return True
         return dia_sigla in info["dias_semana"]
 
     # SEM_AGENDA_PADRAO (ex.: SCA*, SCS*, SCDIST*, SCFEIRA*, SCRURAL*, SCEXTRA* sem sufixo)
