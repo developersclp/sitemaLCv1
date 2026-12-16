@@ -1298,6 +1298,282 @@ def _extrair_saidas_caminhao_painel(cam: Dict[str, Any], data_iso: str) -> List[
     return saidas
 
 
+_RE_PLACA_BR = re.compile(r"^[A-Z]{3}-?\d[A-Z0-9]\d{2}$")
+
+TIPOS_VEICULO_NAO_AUDITAVEIS = (
+    "MANUAL",
+    "VARRICAO",
+    "BALSA",
+    "MOTO",
+    "MOTOCICLETA",
+    "BICICLETA",
+    "CARRINHO",
+    "RETRO",
+    "ESCAVADEIRA",
+    "PA CARREGADEIRA",
+    "TRATOR",
+    "ONIBUS",
+    "VEICULO",
+    "LEVE",
+    "APOIO",
+    "SOCORRO",
+    "PASSEIO",
+    "PICKUP",
+    "UTILITARIO",
+)
+
+
+def _chave_placa_mercosul(placa: Any) -> str:
+    """Chave canônica tolerante a erro de digitação comum na 5ª posição Mercosul (1↔I, 0↔O)."""
+    p = re.sub(r"[^A-Z0-9]", "", str(placa or "").upper())
+    if len(p) == 7 and p[:3].isalpha() and p[3].isdigit() and p[5:].isdigit():
+        c4 = p[4]
+        if c4 == "1":
+            c4 = "I"
+        elif c4 == "0":
+            c4 = "O"
+        return p[:4] + c4 + p[5:]
+    return p
+
+
+def _eh_veiculo_auditavel_vistoria(placa: str, tipo_veiculo: str = "", tem_vistoria: bool = False) -> bool:
+    """
+    Determina se o rastreador/veículo deve entrar na auditoria de saídas x vistoria.
+    - Se a placa já possui vistoria no GirosPlus no dia, SEMPRE entra.
+    - Caso contrário, exige placa brasileira válida (evita CME-02, LUT-05, ECOLOCAR)
+      e exclui equipamentos que não fazem vistoria de frota pesada (Varrição, Manual,
+      Balsa, Retroescavadeira, Moto, Ônibus, Socorro, Veículo leve).
+    """
+    if tem_vistoria:
+        return True
+    pl = str(placa or "").upper().strip()
+    if not pl or not _RE_PLACA_BR.match(pl):
+        return False
+    if pl.startswith(("CME-", "LUT-", "RET-")):
+        return False
+    tipo_norm = _norm_ascii(tipo_veiculo).upper().strip()
+    if tipo_norm:
+        for excl in TIPOS_VEICULO_NAO_AUDITAVEIS:
+            if excl in tipo_norm:
+                return False
+    return True
+
+
+def _detectar_saidas_gps_turnos(
+    pts: List[Tuple[datetime, float, float, float, str]],
+    garagens_cid: List[Dict[str, Any]],
+    data_iso: str,
+    cid_t: str = "",
+    rd_saida_macro: str = "",
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """
+    Analisa a trilha GPS cronológica do dia operacional e retorna (lista_de_saidas, retido_garagem):
+    - Ignora retorno da madrugada (turno noturno do dia anterior chegando à garagem entre 04h-07h)
+      quando há parada/desligamento >= 20 min seguida de nova saída real.
+    - Detecta 2 turnos distintos (DIURNO < 15h e NOTURNO >= 15h) quando há parada/retorno
+      à garagem >= 20 min entre os turnos, evitando cruzar vistoria das 18h com saída das 06h.
+    """
+    if len(pts) < 2:
+        return [], False
+
+    # 1. Identifica garagem oficial tocada pela trilha (se houver)
+    gar_ref = None
+    raio_gar = 280.0
+    for g in (garagens_cid or []):
+        glat, glon = float(g.get("lat") or 0.0), float(g.get("lon") or 0.0)
+        if glat == 0.0 and glon == 0.0:
+            continue
+        rg = max(220.0, float(g.get("raio_m") or 280.0))
+        for _, la_i, lo_i, _, _ in pts:
+            if _haversine_m(la_i, lo_i, glat, glon) <= rg + 120.0:
+                gar_ref = (glat, glon)
+                raio_gar = rg
+                break
+        if gar_ref:
+            break
+
+    base_lat, base_lon = gar_ref if gar_ref else (pts[0][1], pts[0][2])
+
+    # Verifica se ficou retido no pátio o dia todo
+    km_dia = 0.0
+    desloc_max_dia = 0.0
+    for idx in range(len(pts)):
+        d_b = _haversine_m(base_lat, base_lon, pts[idx][1], pts[idx][2])
+        if d_b > desloc_max_dia:
+            desloc_max_dia = d_b
+        if idx > 0:
+            d_seg = _haversine_m(pts[idx - 1][1], pts[idx - 1][2], pts[idx][1], pts[idx][2])
+            if d_seg <= 8000.0:
+                km_dia += d_seg / 1000.0
+
+    if km_dia < 0.8 and desloc_max_dia < 300.0:
+        return [], True
+
+    # 2. Quebra a trilha em viagens separadas por paradas reais de troca de turno (>= 20 min):
+    #    - silêncio GPS >= 20 min com veículo estacionado no mesmo local (<= 450m) ou na garagem
+    #    - OU permanência contínua na garagem >= 20 min
+    limiar_gar_in = (raio_gar + 60.0) if gar_ref else 240.0
+    limiar_gar_out = (raio_gar + 110.0) if gar_ref else 300.0
+
+    viagens_idx: List[List[int]] = []
+    cur_trip: List[int] = [0]
+    in_gar_start_idx: Optional[int] = 0 if (gar_ref and _haversine_m(base_lat, base_lon, pts[0][1], pts[0][2]) <= limiar_gar_in) else None
+    parado_start_idx: Optional[int] = 0
+
+    for i in range(1, len(pts)):
+        dt_prev, la_prev, lo_prev, _, _ = pts[i - 1]
+        dt_cur, la_cur, lo_cur, vel_cur, _ = pts[i]
+        gap_min = (dt_cur - dt_prev).total_seconds() / 60.0
+        dist_step = _haversine_m(la_prev, lo_prev, la_cur, lo_cur)
+        in_gar_cur = bool(gar_ref and _haversine_m(base_lat, base_lon, la_cur, lo_cur) <= limiar_gar_in)
+
+        quebra = False
+        # (a) Ignição desligada / silêncio GPS >= 20 min estacionado (mesmo local <= 450m ou garagem)
+        if gap_min >= 20.0 and (dist_step <= 450.0 or in_gar_cur):
+            quebra = True
+        # (b) Permanência contínua dentro da garagem >= 20 min seguida de saída
+        if gar_ref:
+            if in_gar_cur:
+                if in_gar_start_idx is None:
+                    in_gar_start_idx = i
+            else:
+                if in_gar_start_idx is not None:
+                    dur_gar_min = (dt_cur - pts[in_gar_start_idx][0]).total_seconds() / 60.0
+                    if dur_gar_min >= 20.0 and _haversine_m(base_lat, base_lon, la_cur, lo_cur) >= limiar_gar_out:
+                        quebra = True
+                    in_gar_start_idx = None
+        else:
+            # Sem garagem cadastrada: detecta parada estacionária contínua >= 25 min (raio <= 200m)
+            if parado_start_idx is not None:
+                p_ref = pts[parado_start_idx]
+                if _haversine_m(p_ref[1], p_ref[2], la_cur, lo_cur) <= 200.0 and vel_cur <= 10.0:
+                    pass
+                else:
+                    dur_par_min = (dt_cur - p_ref[0]).total_seconds() / 60.0
+                    if dur_par_min >= 25.0:
+                        quebra = True
+                    parado_start_idx = i
+            else:
+                parado_start_idx = i
+
+        if quebra and cur_trip:
+            viagens_idx.append(cur_trip)
+            cur_trip = [i]
+        else:
+            cur_trip.append(i)
+
+    if cur_trip:
+        viagens_idx.append(cur_trip)
+
+    # 3. Calcula métricas e horário real de saída de cada viagem
+    viagens_validas: List[Dict[str, Any]] = []
+    for idxs in viagens_idx:
+        if len(idxs) < 2:
+            continue
+        p0 = pts[idxs[0]]
+        v_km = 0.0
+        v_desloc = 0.0
+        for k_pos, idx_p in enumerate(idxs):
+            d0 = _haversine_m(p0[1], p0[2], pts[idx_p][1], pts[idx_p][2])
+            if d0 > v_desloc:
+                v_desloc = d0
+            if k_pos > 0:
+                prev_p = pts[idxs[k_pos - 1]]
+                ds = _haversine_m(prev_p[1], prev_p[2], pts[idx_p][1], pts[idx_p][2])
+                if ds <= 8000.0:
+                    v_km += ds / 1000.0
+        if v_km < 0.8 and v_desloc < 300.0:
+            continue
+
+        # Determina momento real de saída da base dentro desta viagem
+        dt_saida_v = p0[0]
+        if gar_ref and _haversine_m(base_lat, base_lon, p0[1], p0[2]) <= limiar_gar_in:
+            for idx_p in idxs:
+                if _haversine_m(base_lat, base_lon, pts[idx_p][1], pts[idx_p][2]) >= limiar_gar_out:
+                    dt_saida_v = pts[idx_p][0]
+                    break
+        else:
+            # Aguarda sair > 120m do ponto inicial estacionado desta viagem (se começou parado)
+            for idx_p in idxs:
+                if _haversine_m(p0[1], p0[2], pts[idx_p][1], pts[idx_p][2]) >= 120.0 or pts[idx_p][3] >= 12.0:
+                    dt_saida_v = pts[idx_p][0]
+                    break
+
+        viagens_validas.append({
+            "saida_dt": dt_saida_v,
+            "chegada_dt": pts[idxs[-1]][0],
+            "km": round(v_km, 1),
+            "iniciou_na_garagem": bool(gar_ref and _haversine_m(base_lat, base_lon, p0[1], p0[2]) <= limiar_gar_in),
+        })
+
+    if not viagens_validas:
+        return [], True
+
+    # 4. Filtra retorno da madrugada (turno noturno do dia anterior finalizando às 04h-06h)
+    hora_abertura = 4 if str(cid_t or "").lower().strip() == "cuiaba" else 5
+    if len(viagens_validas) >= 2:
+        v0 = viagens_validas[0]
+        v1 = viagens_validas[1]
+        abriu_na_madrugada = (
+            v0["saida_dt"].strftime("%Y-%m-%d") == data_iso
+            and (v0["saida_dt"].hour == hora_abertura and v0["saida_dt"].minute <= 35)
+            and not v0["iniciou_na_garagem"]
+        )
+        terminou_cedo = v0["chegada_dt"].strftime("%Y-%m-%d") == data_iso and v0["chegada_dt"].hour <= 8
+        proxima_e_diurna = v1["saida_dt"].strftime("%Y-%m-%d") == data_iso and (5 <= v1["saida_dt"].hour <= 12)
+        if abriu_na_madrugada and terminou_cedo and proxima_e_diurna:
+            viagens_validas = viagens_validas[1:]
+
+    # 5. Consolida em até 2 saídas por dia: DIURNO (< 15h de data_iso) e NOTURNO (>= 15h de data_iso)
+    #    Se já existe turno DIURNO, só abre turno NOTURNO a partir de uma viagem iniciada após pausa real (>= 20 min)
+    #    ou a partir das 17h (evita confundir última descarga do diurno às 16:35 com início do noturno).
+    v_diurnas = [v for v in viagens_validas if v["saida_dt"].strftime("%Y-%m-%d") == data_iso and v["saida_dt"].hour < 15]
+    v_noturnas_raw = [v for v in viagens_validas if v["saida_dt"].strftime("%Y-%m-%d") == data_iso and v["saida_dt"].hour >= 15]
+    if v_diurnas and v_noturnas_raw:
+        fim_diurno = v_diurnas[-1]["chegada_dt"]
+        v_noturnas = [
+            v for v in v_noturnas_raw
+            if v["saida_dt"].hour >= 17 or (v["saida_dt"] - fim_diurno).total_seconds() >= 1200.0
+        ]
+    else:
+        v_noturnas = v_noturnas_raw
+
+    saidas_finais: List[Dict[str, Any]] = []
+    if v_diurnas:
+        dt_s_d = v_diurnas[0]["saida_dt"]
+        # Usa macro de Saída de Garagem do RD apenas se estiver no mesmo turno diurno (e coerente)
+        if rd_saida_macro:
+            dt_m = _parse_dt_str(rd_saida_macro)
+            if dt_m and dt_m.strftime("%Y-%m-%d") == data_iso and dt_m.hour < 15:
+                dt_s_d = dt_m
+        saidas_finais.append({
+            "turno": "DIURNO",
+            "saida_dt": dt_s_d.strftime("%Y-%m-%d %H:%M:%S"),
+            "chegada_dt": v_diurnas[-1]["chegada_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+            "km_rodado": round(sum(v["km"] for v in v_diurnas), 1),
+        })
+    if v_noturnas:
+        dt_s_n = v_noturnas[0]["saida_dt"]
+        saidas_finais.append({
+            "turno": "NOTURNO",
+            "saida_dt": dt_s_n.strftime("%Y-%m-%d %H:%M:%S"),
+            "chegada_dt": v_noturnas[-1]["chegada_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+            "km_rodado": round(sum(v["km"] for v in v_noturnas), 1),
+        })
+
+    if not saidas_finais:
+        v0 = viagens_validas[0]
+        turno_fb = "NOTURNO" if v0["saida_dt"].hour >= 15 else "DIURNO"
+        saidas_finais.append({
+            "turno": turno_fb,
+            "saida_dt": v0["saida_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+            "chegada_dt": viagens_validas[-1]["chegada_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+            "km_rodado": round(sum(v["km"] for v in viagens_validas), 1),
+        })
+
+    return saidas_finais, False
+
+
 def _coletar_saidas_frota_complementar_dia(
     engine: Any,
     cid_t: str,
@@ -1324,15 +1600,33 @@ def _coletar_saidas_frota_complementar_dia(
     rd_saida_macro: Dict[str, str] = {}
     rd_operacao_map: Dict[str, str] = {}
     rt_mot_map: Dict[str, str] = {}
+    rt_tipo_map: Dict[str, str] = {}
+
+    # Mapa fuzzy Mercosul (1↔I, 0↔O) para unificar duplicidades como GAJ-7125 (Rascol) ↔ GAJ-7I25 (GirosPlus)
+    fuzzy_para_canon: Dict[str, str] = {}
+    for pl_v in placas_vistoriadas_dia:
+        fk = _chave_placa_mercosul(pl_v)
+        if fk:
+            fuzzy_para_canon[fk] = pl_v
+    ja_proc_fuzzy: Set[str] = {_chave_placa_mercosul(p) for p in placas_ja_processadas if p}
 
     try:
         for v in (inlog_svc.get_veiculos_tempo_real(contrato_id=cid_t, operacao="TODAS", force_refresh=False) or []):
-            pl = formatar_placa_hifen(v.get("placaVeiculo") or v.get("identificadorVeiculo"))
-            if pl:
-                placas_cand.add(pl)
-                mat = str(v.get("matriculaMotorista") or "").strip()
-                if mat and mat in motoristas_map:
-                    rt_mot_map[pl] = motoristas_map[mat]
+            pl_raw = formatar_placa_hifen(v.get("placaVeiculo") or v.get("identificadorVeiculo"))
+            if not pl_raw:
+                continue
+            fk = _chave_placa_mercosul(pl_raw)
+            pl = fuzzy_para_canon.get(fk, pl_raw)
+            tipo_rt = str(v.get("tipo") or v.get("tipoVeiculo") or v.get("descricaoTipoVeiculo") or "").strip()
+            if tipo_rt and pl not in rt_tipo_map:
+                rt_tipo_map[pl] = tipo_rt
+            tipo_ef = tipo_rt or veiculos_tipo_map.get(pl) or veiculos_tipo_map.get(pl_raw) or ""
+            if not _eh_veiculo_auditavel_vistoria(pl, tipo_ef, tem_vistoria=(pl in placas_vistoriadas_dia)):
+                continue
+            placas_cand.add(pl)
+            mat = str(v.get("matriculaMotorista") or "").strip()
+            if mat and mat in motoristas_map:
+                rt_mot_map[pl] = motoristas_map[mat]
     except Exception:
         pass
 
@@ -1347,8 +1641,12 @@ def _coletar_saidas_frota_complementar_dia(
         finally:
             conn_rd.close()
         for item in rows_rd:
-            pl = formatar_placa_hifen(item["placa"])
-            if not pl:
+            pl_raw = formatar_placa_hifen(item["placa"])
+            if not pl_raw:
+                continue
+            pl = fuzzy_para_canon.get(_chave_placa_mercosul(pl_raw), pl_raw)
+            tipo_ef = rt_tipo_map.get(pl) or veiculos_tipo_map.get(pl) or ""
+            if not _eh_veiculo_auditavel_vistoria(pl, tipo_ef, tem_vistoria=(pl in placas_vistoriadas_dia)):
                 continue
             placas_cand.add(pl)
             op_s = str(item["setor"] or item["operacao"] or item["grupo_controle"] or "").strip()
@@ -1369,7 +1667,10 @@ def _coletar_saidas_frota_complementar_dia(
     except Exception:
         pass
 
-    faltantes = sorted(placas_cand - placas_ja_processadas)
+    faltantes = sorted(
+        pl for pl in (placas_cand - placas_ja_processadas)
+        if _chave_placa_mercosul(pl) not in ja_proc_fuzzy
+    )
     if not faltantes:
         return [], set()
 
@@ -1433,69 +1734,37 @@ def _coletar_saidas_frota_complementar_dia(
             continue
         pts.sort(key=lambda x: x[0])
 
-        # Calcula km rodado e deslocamento máximo a partir da origem/garagem
-        km_tot = 0.0
-        lat0, lon0 = pts[0][1], pts[0][2]
-        gar_ref = None
-        raio_gar = 280.0
-        for g in garagens_cid:
-            glat, glon = float(g.get("lat") or 0.0), float(g.get("lon") or 0.0)
-            rg = max(220.0, float(g.get("raio_m") or 280.0))
-            if _haversine_m(lat0, lon0, glat, glon) <= rg + 150.0:
-                gar_ref = (glat, glon)
-                raio_gar = rg
-                break
-        base_lat, base_lon = gar_ref if gar_ref else (lat0, lon0)
-
-        desloc_max_m = 0.0
         mot_nome = rt_mot_map.get(pl, "")
-        for idx in range(len(pts)):
-            dt_i, la_i, lo_i, _, m_i = pts[idx]
-            if m_i and not mot_nome:
-                mot_nome = m_i
-            d_base = _haversine_m(base_lat, base_lon, la_i, lo_i)
-            if d_base > desloc_max_m:
-                desloc_max_m = d_base
-            if idx > 0:
-                d_seg = _haversine_m(pts[idx - 1][1], pts[idx - 1][2], la_i, lo_i)
-                if d_seg <= 8000.0:
-                    km_tot += d_seg / 1000.0
+        if not mot_nome:
+            for _, _, _, _, m_i in pts:
+                if m_i:
+                    mot_nome = m_i
+                    break
 
-        # Se rodou menos de 0,8 km e não se afastou 300m da base/garagem -> ficou retido no pátio/oficina!
-        if km_tot < 0.8 and desloc_max_m < 300.0:
+        saidas_turnos, retido_gar = _detectar_saidas_gps_turnos(
+            pts=pts,
+            garagens_cid=garagens_cid,
+            data_iso=d_t,
+            cid_t=cid_t,
+            rd_saida_macro=rd_saida_macro.get(pl, ""),
+        )
+        if retido_gar or not saidas_turnos:
             retidas_garagem.add(pl)
             continue
 
-        # Determina horário real de saída da base/garagem
-        saida_dt_str = rd_saida_macro.get(pl, "")
-        if not saida_dt_str:
-            limiar_saida = (raio_gar + 70.0) if gar_ref else 200.0
-            dt_chosen = None
-            for dt_i, la_i, lo_i, vel_i, _ in pts:
-                dist_b = _haversine_m(base_lat, base_lon, la_i, lo_i)
-                if dist_b >= limiar_saida or (not gar_ref and vel_i >= 10.0 and dist_b >= 100.0):
-                    dt_chosen = dt_i
-                    break
-            if dt_chosen is None:
-                dt_chosen = pts[0][0]
-            saida_dt_str = dt_chosen.strftime("%Y-%m-%d %H:%M:%S")
-
-        chegada_dt_str = pts[-1][0].strftime("%Y-%m-%d %H:%M:%S")
-        dt_saida_obj = _parse_dt_str(saida_dt_str) or pts[0][0]
-        turno_ev = "NOTURNO" if dt_saida_obj.hour >= 15 else "DIURNO"
-        tipo_v = veiculos_tipo_map.get(pl) or "Frota Operacional"
-
-        evs_out.append({
-            "placa": pl,
-            "turno": turno_ev,
-            "saida_dt": saida_dt_str,
-            "chegada_dt": chegada_dt_str,
-            "motorista": mot_nome or "Não informado",
-            "tipo_veiculo": tipo_v,
-            "setores": rd_operacao_map.get(pl) or tipo_v,
-            "km_rodado": round(km_tot, 1),
-            "origem_saida": "FROTA_GPS",
-        })
+        tipo_v = rt_tipo_map.get(pl) or veiculos_tipo_map.get(pl) or "Frota Operacional"
+        for st_ev in saidas_turnos:
+            evs_out.append({
+                "placa": pl,
+                "turno": st_ev["turno"],
+                "saida_dt": st_ev["saida_dt"],
+                "chegada_dt": st_ev["chegada_dt"],
+                "motorista": mot_nome or "Não informado",
+                "tipo_veiculo": tipo_v,
+                "setores": rd_operacao_map.get(pl) or tipo_v,
+                "km_rodado": st_ev["km_rodado"],
+                "origem_saida": "FROTA_GPS",
+            })
 
     return evs_out, retidas_garagem
 
@@ -1515,8 +1784,9 @@ def _parear_vistoria_para_saida(
         if not v_dt:
             continue
         diff_min = (v_dt - saida_dt).total_seconds() / 60.0
-        # Janela operacional plausível: até 10h antes da saída até 14h depois da saída
-        if diff_min < -600.0 or diff_min > 840.0:
+        # Janela operacional por turno: até 5h antes da saída até no máximo 6h depois da saída
+        # (evita parear uma vistoria do turno noturno 18h com uma saída do turno diurno 06h)
+        if diff_min < -300.0 or diff_min > 360.0:
             continue
         usado_pen = 10000.0 if v["recno_id"] in ja_usadas else 0.0
         # Prioriza vistorias feitas ANTES da saída dentro de 4h, depois vistorias próximas
@@ -1673,10 +1943,14 @@ def analisar_painel_vistorias(
             continue
         vistorias_periodo.append(r)
 
-    # Indexa vistorias por placa (incluindo D-1 e D+1 e filial irmã) para pareamento com saídas
+    # Indexa vistorias por placa (incluindo D-1 e D+1, filial irmã e chave Mercosul 1↔I) para pareamento com saídas
     vistorias_por_placa: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    vistorias_por_placa_fuzzy: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in rows_vist_ext:
         vistorias_por_placa[r["placa"]].append(r)
+        fk_v = _chave_placa_mercosul(r["placa"])
+        if fk_v:
+            vistorias_por_placa_fuzzy[fk_v].append(r)
 
     # Indexa agendamentos por placa e por (placa, etapa_codigo)
     agend_por_placa: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -1755,6 +2029,8 @@ def analisar_painel_vistorias(
                         res_pt = None
 
                 if res_pt:
+                    placas_vist_dia_t = placas_vist_por_cid_dia.get((cid_t, d_t), set())
+                    placas_vist_fuzzy_t = {_chave_placa_mercosul(p) for p in placas_vist_dia_t if p}
                     for cam in (res_pt.get("caminhoes") or []):
                         pl_c = formatar_placa_hifen(cam.get("placa"))
                         if pl_c:
@@ -1765,6 +2041,9 @@ def analisar_painel_vistorias(
                                     continue
                             if not ev.get("tipo_veiculo") or ev["tipo_veiculo"] == "Coletor":
                                 ev["tipo_veiculo"] = veiculos_tipo_map.get(ev["placa"], ev.get("tipo_veiculo") or "Compactador")
+                            tem_v_ev = (ev["placa"] in placas_vist_dia_t) or (_chave_placa_mercosul(ev["placa"]) in placas_vist_fuzzy_t)
+                            if not _eh_veiculo_auditavel_vistoria(ev["placa"], ev.get("tipo_veiculo", ""), tem_vistoria=tem_v_ev):
+                                continue
                             ev["contrato_id"] = cid_t
                             ev["data_iso"] = d_t
                             ev["filial_codigo"] = fil_pad
@@ -1867,7 +2146,7 @@ def analisar_painel_vistorias(
             s_dt = _parse_dt_str(ev["saida_dt"])
             if not s_dt:
                 continue
-            cands = vistorias_por_placa.get(ev["placa"], [])
+            cands = vistorias_por_placa.get(ev["placa"]) or vistorias_por_placa_fuzzy.get(_chave_placa_mercosul(ev["placa"]), [])
             vist = _parear_vistoria_para_saida(s_dt, ev["turno"], cands, ja_usadas, tol_min)
 
             if vist is None:
@@ -1921,6 +2200,11 @@ def analisar_painel_vistorias(
 
             info_fil_ev = resolver_info_filial(vist["filial_codigo"] if vist else ev.get("filial_codigo", ""))
             itens_nc_v = json.loads(vist["itens_nc_json"] or "[]") if vist else []
+            aud_dt_obj = _parse_dt_str(vist.get("auditoria_dt")) if vist else None
+            if aud_dt_obj:
+                aud_hhmm_fmt = aud_dt_obj.strftime("%H:%M") if aud_dt_obj.strftime("%Y-%m-%d") == d_iso else aud_dt_obj.strftime("%d/%m %H:%M")
+            else:
+                aud_hhmm_fmt = "-"
             saidas_cruzadas.append({
                 "data_iso": d_iso,
                 "data_br": datetime.strptime(d_iso, "%Y-%m-%d").strftime("%d/%m/%Y"),
@@ -1948,7 +2232,7 @@ def analisar_painel_vistorias(
                 "visto": vist.get("visto", "") if vist else "",
                 "auditor_usuario": vist.get("auditor_usuario", "") if vist else "",
                 "auditoria_dt": vist.get("auditoria_dt", "") if vist else "",
-                "auditoria_hhmm": (_parse_dt_str(vist.get("auditoria_dt")).strftime("%H:%M") if vist and _parse_dt_str(vist.get("auditoria_dt")) else "-"),
+                "auditoria_hhmm": aud_hhmm_fmt,
                 "auditoria_antes_de_sair": aud_antes,
                 "saiu_sem_auditoria": saiu_sem_aud,
                 "motivo_auditoria": motivo_aud,

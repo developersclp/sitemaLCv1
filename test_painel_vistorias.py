@@ -399,6 +399,65 @@ class TestPainelVistorias(unittest.TestCase):
         self.assertEqual(evs[0]["saida_dt"], "2026-12-10 06:20:00")
         self.assertIn("RKV-4H82", retidas)
 
+    def test_08_filtro_frota_auditavel_mercosul_e_turnos_gps(self):
+        from datetime import datetime
+
+        # 1. Filtro de frota auditável
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("CME-02", "MANUAL"))
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("LUT-05", "VARRICAO"))
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("ECOLOCAR", "BALSA"))
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("RET-0096", "RETRO ESCAVADEIRA"))
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("QWX-6127", "VEICULO"))
+        self.assertFalse(painel_vistorias._eh_veiculo_auditavel_vistoria("OAO-9D97", "ONIBUS"))
+        self.assertTrue(painel_vistorias._eh_veiculo_auditavel_vistoria("QWX-6127", "VEICULO", tem_vistoria=True))
+        self.assertTrue(painel_vistorias._eh_veiculo_auditavel_vistoria("FSK-8J71", "15 M³ - COMPACTADOR"))
+        self.assertTrue(painel_vistorias._eh_veiculo_auditavel_vistoria("IZR-9B37", "08 M³ - CACAMBA"))
+
+        # 2. Normalização Mercosul 1↔I
+        self.assertEqual(
+            painel_vistorias._chave_placa_mercosul("GAJ-7125"),
+            painel_vistorias._chave_placa_mercosul("GAJ-7I25"),
+        )
+
+        # 3. Retorno da madrugada (05:03..05:40) + parada na garagem + saída diurna real (07:04) + noturno (19:00)
+        pts = [
+            (datetime(2026, 12, 15, 5, 3, 0), -7.9500, -34.8800, 35.0, ""),
+            (datetime(2026, 12, 15, 5, 20, 0), -7.9400, -34.8800, 30.0, ""),
+            (datetime(2026, 12, 15, 5, 40, 0), -7.9340, -34.8840, 5.0, ""),
+            # Ignição desligada na garagem de 05:40 às 06:58 (78 min)
+            (datetime(2026, 12, 15, 6, 58, 0), -7.9340, -34.8840, 0.0, ""),
+            (datetime(2026, 12, 15, 7, 4, 0), -7.9380, -34.8840, 28.0, ""),
+            (datetime(2026, 12, 15, 11, 30, 0), -7.9600, -34.8840, 32.0, ""),
+            (datetime(2026, 12, 15, 15, 40, 0), -7.9340, -34.8840, 5.0, ""),
+            # Parada de troca de turno 15:40 às 18:55 (3h15)
+            (datetime(2026, 12, 15, 18, 55, 0), -7.9340, -34.8840, 0.0, ""),
+            (datetime(2026, 12, 15, 19, 2, 0), -7.9400, -34.8840, 30.0, ""),
+            (datetime(2026, 12, 15, 22, 30, 0), -7.9700, -34.8840, 35.0, ""),
+        ]
+        saidas, ret = painel_vistorias._detectar_saidas_gps_turnos(
+            pts, [{"lat": -7.9340, "lon": -34.8840, "raio_m": 250}], "2026-12-15", cid_t="paulista"
+        )
+        self.assertFalse(ret)
+        self.assertEqual(len(saidas), 2)
+        self.assertEqual(saidas[0]["turno"], "DIURNO")
+        self.assertEqual(saidas[0]["saida_dt"], "2026-12-15 07:04:00")
+        self.assertEqual(saidas[1]["turno"], "NOTURNO")
+        self.assertEqual(saidas[1]["saida_dt"], "2026-12-15 19:02:00")
+
+        # 4. Pareamento por turno não cruza vistoria das 18:23 com saída das 07:04
+        v_not = {"recno_id": "V_NOT", "vistoria_dt": "2026-12-15 18:23:00"}
+        self.assertIsNone(
+            painel_vistorias._parear_vistoria_para_saida(
+                datetime(2026, 12, 15, 7, 4, 0), "DIURNO", [v_not], set(), 10
+            )
+        )
+        self.assertEqual(
+            painel_vistorias._parear_vistoria_para_saida(
+                datetime(2026, 12, 15, 19, 2, 0), "NOTURNO", [v_not], set(), 10
+            )["recno_id"],
+            "V_NOT",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
