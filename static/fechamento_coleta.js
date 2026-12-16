@@ -368,7 +368,6 @@ const Analyze = (() => {
     let num = 0, numGps = 0, den = 0, ok = false;
     for (const f of feats) {
       const p = f.properties || {};
-      if (p.is_manual || p.classification === 'manual') continue;
       const td = p.total_days;
       if (typeof td !== 'number' || td <= 0 || typeof p.missed !== 'number') continue;
       const L = (typeof p.len_m === 'number') ? p.len_m : segLengthKm(f) * 1000;

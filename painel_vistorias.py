@@ -3204,12 +3204,12 @@ def gerar_pdf_painel_vistorias(dados: Dict[str, Any]) -> Tuple[bytes, str]:
     ]))
     elems.append(kpi_tbl)
 
-    # Ranking Cidades
+    # Ranking Cidades (todas, sem corte)
     cidades = dados.get("cidades") or []
     if cidades:
         elems.append(Paragraph("1. Consolidado por Cidade / Filial", s_sec))
         linhas_cid = [["Cidade / Filial", "Saídas", "Sem Vist.", "Antes Sair", "Saiu s/ Aud.", "Vistorias", "Auditadas", "Problemas", "Sem Atend.", "Nota ICF"]]
-        for c in cidades[:25]:
+        for c in cidades:
             linhas_cid.append([
                 Paragraph(xml_esc(str(c.get("nome", ""))), s_cel_b),
                 str(c.get("saidas", 0)), str(c.get("sem_vistoria", 0)), str(c.get("fez_antes", 0)),
@@ -3230,43 +3230,120 @@ def gerar_pdf_painel_vistorias(dados: Dict[str, Any]) -> Tuple[bytes, str]:
         ]))
         elems.append(t_cid)
 
-    # Alertas de Saídas Irregulares (Sem Vistoria / Após Saída / Sem Auditoria)
-    irreg = [s for s in (dados.get("saidas_cruzadas") or []) if s.get("status_saida") != "CONFORME"]
-    if irreg:
-        elems.append(Paragraph(f"2. Alertas de Saída & Auditoria ({len(irreg)} ocorrências; exibindo até 45)", s_sec))
-        linhas_ir = [["Data", "Cidade", "Placa", "Turno", "Saída", "Vistoria", "Δ min", "Visto", "Status"]]
-        for s in irreg[:45]:
-            linhas_ir.append([
+    # 2. Relação Completa de Saídas & Auditoria (TODOS os registros, incluindo feitos/conformes)
+    todas_saidas = list(dados.get("saidas_cruzadas") or [])
+    if todas_saidas:
+        qtd_com_vist = sum(1 for s in todas_saidas if s.get("tem_vistoria"))
+        qtd_conforme = sum(1 for s in todas_saidas if s.get("status_saida") == "CONFORME")
+        qtd_sem_vist = sum(1 for s in todas_saidas if s.get("status_saida") == "SEM_VISTORIA")
+        elems.append(
+            Paragraph(
+                f"2. Relação Completa de Saídas & Auditoria ({len(todas_saidas)} saídas — "
+                f"{qtd_com_vist} com vistoria · {qtd_conforme} conformes · {qtd_sem_vist} sem vistoria)",
+                s_sec,
+            )
+        )
+        linhas_sd = [["Data", "Cidade", "Placa", "Turno", "Saída", "Vistoria", "Δ min", "Visto", "Auditoria", "Status"]]
+        estilo_sd = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F172A")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 7.1),
+            ("ALIGN", (3, 0), (8, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+        ]
+        for idx_s, s in enumerate(todas_saidas, start=1):
+            st_raw = str(s.get("status_saida", ""))
+            visto_fmt = "SIM" if str(s.get("visto") or "").upper() in ("S", "SIM") else "NÃO"
+            aud_fmt = str(s.get("auditoria_hhmm") or "-")
+            linhas_sd.append([
                 s.get("data_br", ""),
-                Paragraph(xml_esc(str(s.get("cidade_nome", ""))[:30]), s_cel),
+                Paragraph(xml_esc(str(s.get("cidade_nome", ""))[:26]), s_cel),
                 Paragraph(f"<b>{xml_esc(str(s.get('placa', '')))}</b>", s_cel_b),
                 s.get("turno", ""),
                 s.get("saida_hhmm", "-"),
                 s.get("vistoria_hhmm", "-"),
                 str(s.get("delta_saida_min")) if s.get("delta_saida_min") is not None else "-",
-                s.get("visto") or "NÃO",
-                Paragraph(xml_esc(str(s.get("status_saida", "")).replace("_", " ")), s_cel),
+                visto_fmt,
+                aud_fmt,
+                Paragraph(xml_esc(st_raw.replace("_", " ")), s_cel),
             ])
-        t_ir = Table(linhas_ir, colWidths=[21 * mm, 56 * mm, 23 * mm, 19 * mm, 16 * mm, 18 * mm, 15 * mm, 14 * mm, 85 * mm], repeatRows=1)
-        t_ir.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#B91C1C")),
+            if st_raw == "CONFORME":
+                estilo_sd.append(("BACKGROUND", (0, idx_s), (-1, idx_s), colors.HexColor("#ECFDF5")))
+            elif st_raw == "SAIU_SEM_AUDITORIA":
+                estilo_sd.append(("BACKGROUND", (0, idx_s), (-1, idx_s), colors.HexColor("#FEFCE8")))
+            elif st_raw in ("VISTORIA_APOS_SAIDA", "SAIU_COM_PROBLEMA_SEM_ATENDIMENTO"):
+                estilo_sd.append(("BACKGROUND", (0, idx_s), (-1, idx_s), colors.HexColor("#FFF7ED")))
+            elif idx_s % 2 == 0:
+                estilo_sd.append(("BACKGROUND", (0, idx_s), (-1, idx_s), colors.HexColor("#FEF2F2")))
+        t_sd = Table(
+            linhas_sd,
+            colWidths=[19 * mm, 44 * mm, 21 * mm, 17 * mm, 14 * mm, 16 * mm, 13 * mm, 13 * mm, 23 * mm, 93 * mm],
+            repeatRows=1,
+        )
+        t_sd.setStyle(TableStyle(estilo_sd))
+        elems.append(t_sd)
+
+    # 3. Todas as Vistorias Registradas no GirosPlus (incluindo feitas e não cruzadas com saída)
+    todas_vists = list(dados.get("vistorias") or [])
+    if todas_vists:
+        qtd_aud_v = sum(1 for v in todas_vists if str(v.get("visto") or "").upper() in ("S", "SIM"))
+        elems.append(
+            Paragraph(
+                f"3. Vistorias Registradas no GirosPlus ({len(todas_vists)} registros — {qtd_aud_v} auditadas)",
+                s_sec,
+            )
+        )
+        linhas_vs = [["Data", "Hora", "Cidade", "Placa", "Responsável", "Visto", "Auditoria", "Saída", "Status Saída", "Situação"]]
+        estilo_vs = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F766E")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, -1), 7.3),
-            ("ALIGN", (3, 0), (7, -1), "CENTER"),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FEF2F2")]),
-            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#FECACA")),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ]))
-        elems.append(t_ir)
+            ("FONTSIZE", (0, 0), (-1, -1), 7.0),
+            ("ALIGN", (0, 0), (1, -1), "CENTER"),
+            ("ALIGN", (5, 0), (7, -1), "CENTER"),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.8),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.8),
+        ]
+        for v in todas_vists:
+            visto_v = "SIM" if str(v.get("visto") or "").upper() in ("S", "SIM") else "NÃO"
+            aud_dt_v = _parse_dt_str(v.get("auditoria_dt"))
+            aud_str_v = aud_dt_v.strftime("%d/%m %H:%M") if aud_dt_v else "-"
+            sit_v = "COM PROBLEMA" if v.get("tem_problema") else "OK / SEM AVARIAS"
+            st_s_v = str(v.get("status_saida") or "NAO_CRUZADO").replace("_", " ")
+            linhas_vs.append([
+                v.get("data_br", ""),
+                v.get("hora", "-"),
+                Paragraph(xml_esc(str(v.get("cidade_nome", ""))[:24]), s_cel),
+                Paragraph(f"<b>{xml_esc(str(v.get('placa', '')))}</b>", s_cel_b),
+                Paragraph(xml_esc(str(v.get("responsavel") or "-")[:24]), s_cel),
+                visto_v,
+                aud_str_v,
+                str(v.get("saida_hhmm") or "-"),
+                Paragraph(xml_esc(st_s_v), s_cel),
+                Paragraph(xml_esc(sit_v), s_cel),
+            ])
+        t_vs = Table(
+            linhas_vs,
+            colWidths=[19 * mm, 13 * mm, 36 * mm, 21 * mm, 38 * mm, 12 * mm, 22 * mm, 14 * mm, 52 * mm, 46 * mm],
+            repeatRows=1,
+        )
+        t_vs.setStyle(TableStyle(estilo_vs))
+        elems.append(t_vs)
 
-    # Problemas e Atendimentos
+    # 4. Problemas e Atendimentos (todos os registros, sem corte)
     probs = dados.get("problemas") or []
     if probs:
-        elems.append(Paragraph(f"3. Veículos com Não Conformidades & Status de Atendimento ({len(probs)} registros; exibindo até 45)", s_sec))
+        sec_num_pr = 4 if todas_vists else 3
+        elems.append(Paragraph(f"{sec_num_pr}. Veículos com Não Conformidades & Status de Atendimento ({len(probs)} registros)", s_sec))
         linhas_pr = [["Data", "Cidade", "Placa", "Grav.", "Atendimento", "Protheus", "Reinc.", "Não Conformidades / Observação"]]
-        for p in probs[:45]:
+        for p in probs:
             nc_txt = (p.get("nao_conformidades_raw") or p.get("obsv_raw") or "-")[:120]
             linhas_pr.append([
                 p.get("data_br", ""),
@@ -3278,7 +3355,7 @@ def gerar_pdf_painel_vistorias(dados: Dict[str, Any]) -> Tuple[bytes, str]:
                 "SIM" if p.get("reincidente") else "NÃO",
                 Paragraph(xml_esc(nc_txt), s_cel),
             ])
-        t_pr = Table(linhas_pr, colWidths=[20 * mm, 46 * mm, 22 * mm, 18 * mm, 32 * mm, 18 * mm, 13 * mm, 98 * mm], repeatRows=1)
+        t_pr = Table(linhas_pr, colWidths=[20 * mm, 46 * mm, 22 * mm, 18 * mm, 32 * mm, 18 * mm, 13 * mm, 104 * mm], repeatRows=1)
         t_pr.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E293B")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),

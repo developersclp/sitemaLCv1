@@ -197,6 +197,9 @@ class InlogService:
         self._setores_rt_lock = threading.Lock()
         self._rd_lock = threading.Lock()
         self._gps_mem_lock = threading.Lock()
+        self._gps_key_locks_guard = threading.Lock()
+        self._gps_key_locks: Dict[Tuple[str, str], threading.Lock] = {}
+        self._gps_http_sem = threading.Semaphore(6)
         self._mem_cache: Dict[str, Tuple[float, Any]] = {}
         self._gps_mem_cache: "OrderedDict[Tuple[str, str], Tuple[str, List[Dict[str, Any]]]]" = OrderedDict()
         self._rd_mem_cache: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
@@ -901,7 +904,9 @@ class InlogService:
                     "dataInicio": f"{data_iso}T00:00:00",
                     "dataFim": f"{data_iso}T23:59:59",
                 }
-                sucesso, dados, _, _ = self._request_get("/api/RelatorioDiario", params=params, timeout=60)
+                sucesso, dados, _, _ = self._request_get_com_retry(
+                    "/api/RelatorioDiario", params=params, timeout=60, tentativas=3
+                )
                 if sucesso and isinstance(dados, list):
                     items_mem = self._persistir_relatorios_diarios(data_iso, dados)
                     self._rd_mem_cache[data_iso] = items_mem
@@ -1528,6 +1533,40 @@ class InlogService:
             }
         return [por_dt[k] for k in sorted(por_dt.keys())]
 
+    def _get_gps_key_lock(self, chave: Tuple[str, str]) -> threading.Lock:
+        with self._gps_key_locks_guard:
+            lk = self._gps_key_locks.get(chave)
+            if lk is None:
+                # Limpa mapa caso cresça demais (somente locks não ocupados)
+                if len(self._gps_key_locks) > 2500:
+                    livres = [k for k, v in self._gps_key_locks.items() if not v.locked()]
+                    for k in livres[:1000]:
+                        del self._gps_key_locks[k]
+                lk = threading.Lock()
+                self._gps_key_locks[chave] = lk
+            return lk
+
+    def _request_get_com_retry(
+        self,
+        endpoint_path: str,
+        params: Optional[Dict[str, Any]] = None,
+        timeout: int = 35,
+        tentativas: int = 3,
+    ) -> Tuple[bool, Any, int, str]:
+        """Executa _request_get com backoff exponencial em falhas transitórias (timeout, rede, 429, 5xx)."""
+        ultimo: Tuple[bool, Any, int, str] = (False, None, 0, "Sem tentativas")
+        for tentativa in range(max(1, tentativas)):
+            sucesso, dados, code, msg = self._request_get(endpoint_path, params=params, timeout=timeout)
+            ultimo = (sucesso, dados, code, msg)
+            if sucesso:
+                return ultimo
+            # Não retenta erros definitivos de cliente (400/403/404)
+            if code in (400, 403, 404):
+                return ultimo
+            if tentativa + 1 < tentativas:
+                time.sleep(min(4.0, 1.0 * (2 ** tentativa)))
+        return ultimo
+
     def _salvar_gps_mem_cache(
         self, placa_hifen: str, data_iso: str, fetch_ate: str, pts: List[Dict[str, Any]]
     ) -> None:
@@ -1545,7 +1584,7 @@ class InlogService:
                 fetch_merged = str(fetch_ate)
             self._gps_mem_cache[chave] = (fetch_merged, pts_merged)
             self._gps_mem_cache.move_to_end(chave)
-            while len(self._gps_mem_cache) > 400:
+            while len(self._gps_mem_cache) > 1500:
                 self._gps_mem_cache.popitem(last=False)
 
     def get_historico_gps(
@@ -1591,108 +1630,114 @@ class InlogService:
         alvo_minimo = ate_hora if (ate_hora and ate_hora < data_fim) else data_fim
         chave_mem = (placa_hifen, data_iso)
 
-        if not force_refresh:
-            with self._gps_mem_lock:
-                cached_mem = self._gps_mem_cache.get(chave_mem)
-                if cached_mem and cached_mem[0] >= alvo_minimo:
-                    self._gps_mem_cache.move_to_end(chave_mem)
-                    return list(cached_mem[1])
-
-        # Em PostgreSQL (Railway), não persiste pontos GPS brutos em disco;
-        # opera 100% direto em memória (_gps_mem_cache) para nunca usar o disco nem o pool do banco.
-        persistir_disco = not db.IS_POSTGRES
-
-        qtd_local = 0
-        max_dt_local = None
-        fetch_ate = None
-
-        if persistir_disco:
-            conn = None
-            try:
-                conn = db.get_connection()
-                row_stats = conn.execute(
-                    "SELECT COUNT(*) AS qtd, MAX(data_hora) AS max_dt FROM inlog_historico_gps WHERE placa = ? AND data_iso = ?",
-                    (placa_hifen, data_iso),
-                ).fetchone()
-                qtd_local = row_stats["qtd"] if row_stats else 0
-                max_dt_local = row_stats["max_dt"] if row_stats else None
-            except Exception:
-                qtd_local = 0
-                max_dt_local = None
-            finally:
-                if conn is not None:
-                    conn.close()
-
-            fetch_ate = self._obter_fetch_ate(placa_hifen, data_iso)
-
+        # Single-flight por (placa, data_iso): evita requisições duplicadas simultâneas
+        # (ex.: dia D buscando D+1 ao mesmo tempo em que o dia D+1 busca D+1)
+        with self._get_gps_key_lock(chave_mem):
             if not force_refresh:
-                if fetch_ate and fetch_ate >= alvo_minimo:
-                    pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
-                    self._salvar_gps_mem_cache(placa_hifen, data_iso, fetch_ate, pts_db)
-                    return pts_db
-                if data_iso == hoje_str and ate_hora and max_dt_local and str(max_dt_local)[:19] >= ate_hora[:19]:
-                    pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
-                    self._salvar_gps_mem_cache(placa_hifen, data_iso, str(max_dt_local)[:19], pts_db)
-                    return pts_db
+                with self._gps_mem_lock:
+                    cached_mem = self._gps_mem_cache.get(chave_mem)
+                    if cached_mem and cached_mem[0] >= alvo_minimo:
+                        self._gps_mem_cache.move_to_end(chave_mem)
+                        return list(cached_mem[1])
 
-                ponto_corte = None
-                if fetch_ate and max_dt_local:
-                    ponto_corte = max(str(fetch_ate)[:19], str(max_dt_local)[:19])
-                elif max_dt_local:
-                    ponto_corte = str(max_dt_local)[:19]
-                elif fetch_ate:
-                    ponto_corte = str(fetch_ate)[:19]
+            # Em PostgreSQL (Railway), não persiste pontos GPS brutos em disco;
+            # opera 100% direto em memória (_gps_mem_cache) para nunca usar o disco nem o pool do banco.
+            persistir_disco = not db.IS_POSTGRES
 
-                if ponto_corte:
-                    try:
-                        dt_ult = datetime.strptime(ponto_corte, "%Y-%m-%dT%H:%M:%S")
-                        dt_prox = dt_ult + timedelta(seconds=1)
-                        dt_fim = datetime.strptime(data_fim, "%Y-%m-%dT%H:%M:%S")
-                        if dt_prox >= dt_fim:
-                            self._atualizar_fetch_ate(placa_hifen, data_iso, data_fim)
-                            pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
-                            self._salvar_gps_mem_cache(placa_hifen, data_iso, data_fim, pts_db)
-                            return pts_db
-                        data_inicio = dt_prox.strftime("%Y-%m-%dT%H:%M:%S")
-                    except ValueError:
-                        pass
+            qtd_local = 0
+            max_dt_local = None
+            fetch_ate = None
 
-        sucesso, dados, _, _ = self._request_get(
-            "/api/Historico",
-            params={"dataInicio": data_inicio, "dataFim": data_fim, "placa": placa_hifen},
-            timeout=25,
-        )
-
-        # Se veio vazio com hífen e ainda não temos pontos locais, tenta sem hífen uma única vez
-        if (not sucesso or not dados) and qtd_local == 0:
-            placa_sem_hifen = placa_hifen.replace("-", "")
-            if placa_sem_hifen != placa_hifen:
-                sucesso2, dados2, _, _ = self._request_get(
-                    "/api/Historico",
-                    params={"dataInicio": data_inicio, "dataFim": data_fim, "placa": placa_sem_hifen},
-                    timeout=25,
-                )
-                if sucesso2 and isinstance(dados2, list) and len(dados2) > 0:
-                    dados = dados2
-                    sucesso = True
-
-        pts_novos: List[Dict[str, Any]] = []
-        if sucesso and isinstance(dados, list):
-            pts_novos = self._normalizar_pontos_gps(placa_hifen, data_iso, dados)
-            self._salvar_gps_mem_cache(placa_hifen, data_iso, data_fim, pts_novos)
             if persistir_disco:
-                if len(pts_novos) > 0:
-                    self._persistir_historico_gps(placa_hifen, data_iso, dados)
-                self._atualizar_fetch_ate(placa_hifen, data_iso, data_fim)
+                conn = None
+                try:
+                    conn = db.get_connection()
+                    row_stats = conn.execute(
+                        "SELECT COUNT(*) AS qtd, MAX(data_hora) AS max_dt FROM inlog_historico_gps WHERE placa = ? AND data_iso = ?",
+                        (placa_hifen, data_iso),
+                    ).fetchone()
+                    qtd_local = row_stats["qtd"] if row_stats else 0
+                    max_dt_local = row_stats["max_dt"] if row_stats else None
+                except Exception:
+                    qtd_local = 0
+                    max_dt_local = None
+                finally:
+                    if conn is not None:
+                        conn.close()
 
-        with self._gps_mem_lock:
-            cached_now = self._gps_mem_cache.get(chave_mem)
-            if cached_now:
-                return list(cached_now[1])
+                fetch_ate = self._obter_fetch_ate(placa_hifen, data_iso)
 
-        if persistir_disco:
-            return self._ler_historico_gps_db(placa_hifen, data_iso)
-        return pts_novos
+                if not force_refresh:
+                    if fetch_ate and fetch_ate >= alvo_minimo:
+                        pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
+                        self._salvar_gps_mem_cache(placa_hifen, data_iso, fetch_ate, pts_db)
+                        return pts_db
+                    if data_iso == hoje_str and ate_hora and max_dt_local and str(max_dt_local)[:19] >= ate_hora[:19]:
+                        pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
+                        self._salvar_gps_mem_cache(placa_hifen, data_iso, str(max_dt_local)[:19], pts_db)
+                        return pts_db
+
+                    ponto_corte = None
+                    if fetch_ate and max_dt_local:
+                        ponto_corte = max(str(fetch_ate)[:19], str(max_dt_local)[:19])
+                    elif max_dt_local:
+                        ponto_corte = str(max_dt_local)[:19]
+                    elif fetch_ate:
+                        ponto_corte = str(fetch_ate)[:19]
+
+                    if ponto_corte:
+                        try:
+                            dt_ult = datetime.strptime(ponto_corte, "%Y-%m-%dT%H:%M:%S")
+                            dt_prox = dt_ult + timedelta(seconds=1)
+                            dt_fim = datetime.strptime(data_fim, "%Y-%m-%dT%H:%M:%S")
+                            if dt_prox >= dt_fim:
+                                self._atualizar_fetch_ate(placa_hifen, data_iso, data_fim)
+                                pts_db = self._ler_historico_gps_db(placa_hifen, data_iso)
+                                self._salvar_gps_mem_cache(placa_hifen, data_iso, data_fim, pts_db)
+                                return pts_db
+                            data_inicio = dt_prox.strftime("%Y-%m-%dT%H:%M:%S")
+                        except ValueError:
+                            pass
+
+            with self._gps_http_sem:
+                sucesso, dados, _, _ = self._request_get_com_retry(
+                    "/api/Historico",
+                    params={"dataInicio": data_inicio, "dataFim": data_fim, "placa": placa_hifen},
+                    timeout=35,
+                    tentativas=3,
+                )
+
+                # Se veio vazio com hífen e ainda não temos pontos locais, tenta sem hífen uma única vez
+                if (not sucesso or not dados) and qtd_local == 0:
+                    placa_sem_hifen = placa_hifen.replace("-", "")
+                    if placa_sem_hifen != placa_hifen:
+                        sucesso2, dados2, _, _ = self._request_get_com_retry(
+                            "/api/Historico",
+                            params={"dataInicio": data_inicio, "dataFim": data_fim, "placa": placa_sem_hifen},
+                            timeout=35,
+                            tentativas=2,
+                        )
+                        if sucesso2 and isinstance(dados2, list) and len(dados2) > 0:
+                            dados = dados2
+                            sucesso = True
+
+            pts_novos: List[Dict[str, Any]] = []
+            if sucesso and isinstance(dados, list):
+                pts_novos = self._normalizar_pontos_gps(placa_hifen, data_iso, dados)
+                self._salvar_gps_mem_cache(placa_hifen, data_iso, data_fim, pts_novos)
+                if persistir_disco:
+                    if len(pts_novos) > 0:
+                        self._persistir_historico_gps(placa_hifen, data_iso, dados)
+                    self._atualizar_fetch_ate(placa_hifen, data_iso, data_fim)
+
+            with self._gps_mem_lock:
+                cached_now = self._gps_mem_cache.get(chave_mem)
+                if cached_now:
+                    return list(cached_now[1])
+
+            if persistir_disco:
+                return self._ler_historico_gps_db(placa_hifen, data_iso)
+            return pts_novos
 
     def get_historico_gps_janela_operacional(
         self,

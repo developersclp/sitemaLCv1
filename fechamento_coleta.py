@@ -419,38 +419,34 @@ def construir_raw_cidade(
         progress_cb(done_steps, total_steps, f"{cid}: {done_steps}/{len(dias)} dia(s) em cache")
 
     if dias_faltantes:
-        def _run_day(d_iso: str):
-            res = engine.processar_ou_obter_auditoria(
-                contrato_id=cid,
-                data_iso=d_iso,
-                turno="DIURNO",
-                forcar_reprocessamento=False,
-                operacao=operacao_norm,
-                incluir_geojson=False,
-                persistir_banco=False,
-                segmentos_precarregados=segs,
-                centro_precarregado=centro,
-            )
-            aid_d = (res.get("resumo") or {}).get("id") if isinstance(res, dict) else None
-            dmap_d = res.get("detalhes_map") if isinstance(res, dict) else None
-            return int(aid_d) if aid_d else None, dmap_d
-
-        workers = min(4, len(dias_faltantes))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(_run_day, d_iso): d_iso for d_iso in dias_faltantes}
-            for fut in as_completed(futs):
-                d_iso = futs[fut]
-                try:
-                    aid_d, dmap_d = fut.result()
-                    if aid_d:
-                        audit_ids[d_iso] = aid_d
-                    elif isinstance(dmap_d, dict):
-                        detalhes_mem[d_iso] = dmap_d
-                except Exception as e:
-                    print(f"[FECHAMENTO] Aviso ao auditar {cid} em {d_iso}: {e}")
-                done_steps += 1
-                if progress_cb:
-                    progress_cb(done_steps, total_steps, f"{cid}: dia {d_iso} processado")
+        # Processa dias faltantes em ordem cronológica sequencial:
+        # cada dia já paraleliza placas internamente no engine (até 5 placas) e aquece
+        # o cache em memória de D+1 para o dia seguinte, eliminando picos de 20+ threads
+        # simultâneas na API Inlog que causavam timeouts/perdas silenciosas de GPS.
+        for d_iso in dias_faltantes:
+            try:
+                res = engine.processar_ou_obter_auditoria(
+                    contrato_id=cid,
+                    data_iso=d_iso,
+                    turno="DIURNO",
+                    forcar_reprocessamento=False,
+                    operacao=operacao_norm,
+                    incluir_geojson=False,
+                    persistir_banco=False,
+                    segmentos_precarregados=segs,
+                    centro_precarregado=centro,
+                )
+                aid_d = (res.get("resumo") or {}).get("id") if isinstance(res, dict) else None
+                dmap_d = res.get("detalhes_map") if isinstance(res, dict) else None
+                if aid_d:
+                    audit_ids[d_iso] = int(aid_d)
+                elif isinstance(dmap_d, dict):
+                    detalhes_mem[d_iso] = dmap_d
+            except Exception as e:
+                print(f"[FECHAMENTO] Aviso ao auditar {cid} em {d_iso}: {e}")
+            done_steps += 1
+            if progress_cb:
+                progress_cb(done_steps, total_steps, f"{cid}: dia {d_iso} processado")
 
     # 2. Lê detalhes dos dias em cache no banco em uma única conexão
     status_por_dia: Dict[str, Dict[int, Tuple[str, List[str]]]] = dict(detalhes_mem)
@@ -560,12 +556,13 @@ def construir_raw_cidade(
                 continue
 
             ext_m = seg["extensao_m"]
+            eh_via_manual = bool(seg["is_manual"]) or (str(seg.get("tipo") or "").upper() == "MANUAL")
             st_dia, veics_dia = dmap.get(sid, ("not_collected", []))
             coletado = st_dia in ("collected", "possible_manual")
             coletado_gps = st_dia in ("collected", "possible_manual", "possible_gps_gap")
-            eh_man_dia = (st_dia == "possible_manual") or (seg["is_manual"] and st_dia != "not_collected")
+            eh_man_dia = (st_dia == "possible_manual") or (eh_via_manual and st_dia != "not_collected")
 
-            #Classifica setores ativos em diurno e noturno
+            # Classifica setores ativos em diurno e noturno
             ativos_d = [sn for sn in ativos if _nom(sn)["turno"] != "NOTURNO"]
             ativos_n = [sn for sn in ativos if _nom(sn)["turno"] == "NOTURNO"]
 
@@ -596,12 +593,13 @@ def construir_raw_cidade(
                 if eh_man_dia:
                     st_seg["manual_days"] += 1
 
-                if not seg["is_manual"]:
-                    dia_tot[tag] += ext_m
-                    if coletado:
-                        dia_col[tag] += ext_m
-                    if coletado_gps:
-                        dia_gps[tag] += ext_m
+                # Alinhado ao sistema principal (engine.py / app.py): inclui todas as vias
+                # ativas no dia (inclusive manuais) no denominador e conta collected + possible_manual.
+                dia_tot[tag] += ext_m
+                if coletado:
+                    dia_col[tag] += ext_m
+                if coletado_gps:
+                    dia_gps[tag] += ext_m
 
                 veics_dom_dia = [v for v in veics_dia if _eh_veic_domiciliar(v)]
                 for v in veics_dom_dia:
@@ -637,12 +635,12 @@ def construir_raw_cidade(
             missed = max(0, td - col)
             missed_gps = max(0, td - col_gps)
             pct = round((100.0 * col / td), 2) if td > 0 else 0.0
-            is_man = seg["is_manual"] or (info["manual_days"] > 0)
+            is_man = bool(seg["is_manual"]) or (str(seg.get("tipo") or "").upper() == "MANUAL") or (info["manual_days"] > 0)
             ext_m = round(seg["extensao_m"], 2)
             nom_info = _nom(info["sector"])
             schedule = nom_info.get("agenda_rotulo") or "SEG-SAB"
 
-            if not is_man and td > 0:
+            if td > 0:
                 num_m += col * ext_m
                 num_gps_m += col_gps * ext_m
                 den_m += td * ext_m
