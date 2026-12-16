@@ -432,7 +432,8 @@ class TestPainelVistorias(unittest.TestCase):
             # Parada de troca de turno 15:40 às 18:55 (3h15)
             (datetime(2026, 12, 15, 18, 55, 0), -7.9340, -34.8840, 0.0, ""),
             (datetime(2026, 12, 15, 19, 2, 0), -7.9400, -34.8840, 30.0, ""),
-            (datetime(2026, 12, 15, 22, 30, 0), -7.9700, -34.8840, 35.0, ""),
+            (datetime(2026, 12, 15, 20, 30, 0), -7.9850, -34.8840, 35.0, ""),
+            (datetime(2026, 12, 15, 22, 30, 0), -8.0250, -34.8840, 35.0, ""),
         ]
         saidas, ret = painel_vistorias._detectar_saidas_gps_turnos(
             pts, [{"lat": -7.9340, "lon": -34.8840, "raio_m": 250}], "2026-12-15", cid_t="paulista"
@@ -443,6 +444,18 @@ class TestPainelVistorias(unittest.TestCase):
         self.assertEqual(saidas[0]["saida_dt"], "2026-12-15 07:04:00")
         self.assertEqual(saidas[1]["turno"], "NOTURNO")
         self.assertEqual(saidas[1]["saida_dt"], "2026-12-15 19:02:00")
+
+        # 3b. Micro-deslocamento noturno de ~1.5 km (abastecimento/pátio) NÃO deve abrir 2º turno NOTURNO
+        pts_micro = pts[:7] + [
+            (datetime(2026, 12, 15, 17, 25, 0), -7.9340, -34.8840, 0.0, ""),
+            (datetime(2026, 12, 15, 17, 30, 0), -7.9420, -34.8840, 20.0, ""),
+            (datetime(2026, 12, 15, 17, 36, 0), -7.9340, -34.8840, 0.0, ""),
+        ]
+        saidas_micro, _ = painel_vistorias._detectar_saidas_gps_turnos(
+            pts_micro, [{"lat": -7.9340, "lon": -34.8840, "raio_m": 250}], "2026-12-15", cid_t="paulista"
+        )
+        self.assertEqual(len(saidas_micro), 1)
+        self.assertEqual(saidas_micro[0]["turno"], "DIURNO")
 
         # 4. Pareamento por turno não cruza vistoria das 18:23 com saída das 07:04
         v_not = {"recno_id": "V_NOT", "vistoria_dt": "2026-12-15 18:23:00"}

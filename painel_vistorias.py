@@ -1553,13 +1553,18 @@ def _detectar_saidas_gps_turnos(
             "km_rodado": round(sum(v["km"] for v in v_diurnas), 1),
         })
     if v_noturnas:
-        dt_s_n = v_noturnas[0]["saida_dt"]
-        saidas_finais.append({
-            "turno": "NOTURNO",
-            "saida_dt": dt_s_n.strftime("%Y-%m-%d %H:%M:%S"),
-            "chegada_dt": v_noturnas[-1]["chegada_dt"].strftime("%Y-%m-%d %H:%M:%S"),
-            "km_rodado": round(sum(v["km"] for v in v_noturnas), 1),
-        })
+        km_noturno = round(sum(v["km"] for v in v_noturnas), 1)
+        # Exige >= 5 km para abrir 2º turno NOTURNO (evita manobra de pátio/abastecimento de 1-4 km)
+        # e >= 3 km para saída noturna isolada
+        min_km_not = 5.0 if v_diurnas else 3.0
+        if km_noturno >= min_km_not:
+            dt_s_n = v_noturnas[0]["saida_dt"]
+            saidas_finais.append({
+                "turno": "NOTURNO",
+                "saida_dt": dt_s_n.strftime("%Y-%m-%d %H:%M:%S"),
+                "chegada_dt": v_noturnas[-1]["chegada_dt"].strftime("%Y-%m-%d %H:%M:%S"),
+                "km_rodado": km_noturno,
+            })
 
     if not saidas_finais:
         v0 = viagens_validas[0]
