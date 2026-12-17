@@ -669,9 +669,9 @@ def init_db():
             CREATE TABLE IF NOT EXISTS projetos_malha (
                 contrato_id TEXT PRIMARY KEY,
                 malha_arquivo TEXT,
-                malha_mtime REAL,
+                malha_mtime DOUBLE PRECISION,
                 rotas_dir TEXT,
-                rotas_mtime REAL,
+                rotas_mtime DOUBLE PRECISION,
                 n_rotas INTEGER,
                 n_segmentos INTEGER,
                 km_total REAL,
@@ -902,6 +902,14 @@ def init_db():
             if IS_POSTGRES:
                 for col_name, col_def in migracoes:
                     cur.execute(f"ALTER TABLE segmentos_viarios ADD COLUMN IF NOT EXISTS {col_name} {col_def}")
+                # Garante precisão de 64 bits (float8) nas assinaturas CRC32/tamanho de projetos_malha.
+                # Em PostgreSQL, REAL é float4 (24 bits) e truncava CRC32 de 32 bits, disparando
+                # reconstrução completa de todas as 12 cidades em todo deploy/requisição.
+                try:
+                    cur.execute("ALTER TABLE projetos_malha ALTER COLUMN malha_mtime TYPE DOUBLE PRECISION")
+                    cur.execute("ALTER TABLE projetos_malha ALTER COLUMN rotas_mtime TYPE DOUBLE PRECISION")
+                except Exception:
+                    pass
             else:
                 cur.execute("PRAGMA table_info(segmentos_viarios)")
                 colunas_existentes = {row["name"] for row in cur.fetchall()}

@@ -16,6 +16,7 @@ a que pertence (setores_json). Nada é inventado: toda geometria vem da malha of
 """
 
 import ast
+import gc
 import glob
 import json
 import math
@@ -974,8 +975,8 @@ def projeto_precisa_construir(contrato_id: str) -> bool:
     if not st:
         return True
     return (
-        round(float(st.get("malha_mtime") or 0), 1) != malha_mtime
-        or round(float(st.get("rotas_mtime") or 0), 1) != rotas_mtime
+        int(round(float(st.get("malha_mtime") or 0))) != int(round(malha_mtime))
+        or int(round(float(st.get("rotas_mtime") or 0))) != int(round(rotas_mtime))
         or int(st.get("n_rotas") or 0) != n_rotas
         or os.path.basename(st.get("malha_arquivo") or "") != os.path.basename(malha)
     )
@@ -1072,6 +1073,8 @@ def construir_projeto_cidade(contrato_id: str, forcar: bool = False) -> Dict[str
         resultado["duracao_s"] = round(time.time() - t0, 2)
         resultado["arestas_malha"] = len(idx_malha)
         resultado["arestas_fora_da_malha"] = len(fallback)
+        if resultado.get("ok") and int(resultado.get("n_segmentos") or 0) > 0:
+            db._CIDADES_MALHA_PRONTA.add(contrato_id)
         print(
             f"[MALHA] {contrato_id}: projeto construído com {resultado['n_segmentos']} trechos "
             f"({resultado['km_total']} km, {n_rotas} rotas) em {resultado['duracao_s']}s"
@@ -1163,6 +1166,10 @@ def _gravar_projeto(
                             for e in legado
                         ],
                     )
+                cur.execute(
+                    "DELETE FROM auditoria_detalhes WHERE auditoria_id IN (SELECT id FROM auditorias WHERE contrato_id = ?)",
+                    (contrato_id,),
+                )
                 cur.execute("DELETE FROM auditorias WHERE contrato_id = ?", (contrato_id,))
                 cur.execute("DELETE FROM auditorias_periodo_cache WHERE chave LIKE ?", (f"{contrato_id}:%",))
                 cur.execute("DELETE FROM painel_tempos_dia_cache WHERE contrato_id = ?", (contrato_id,))
@@ -1292,5 +1299,10 @@ def preconstruir_todas_cidades():
         try:
             if projeto_precisa_construir(cid):
                 construir_projeto_cidade(cid)
+                with _rota_cache_lock:
+                    _rota_edges_cache.clear()
+                gc.collect()
+            else:
+                db._CIDADES_MALHA_PRONTA.add(cid)
         except Exception as e:
             print(f"[MALHA] Falha ao construir projeto de {cid}: {e}")
